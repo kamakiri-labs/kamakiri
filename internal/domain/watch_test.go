@@ -762,13 +762,18 @@ func TestSetInteractiveStreamsToLive(t *testing.T) {
 		cnameRow(StateServing, "0gbr-1.c2.kamakiri-pages.site"),
 	}}
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0), step: time.Second}
-	watchToLiveFn = func(ctx context.Context, _ APIClient, siteID, domainName string, out io.Writer) error {
+	var makesCanonical bool
+	watchToLiveFn = func(ctx context.Context, _ APIClient, siteID, domainName string, canonical bool, out io.Writer) error {
+		makesCanonical = canonical
 		return watchToLive(tc, siteID, domainName, out, testOpts(clk, ctx))
 	}
 
 	var out bytes.Buffer
 	if err := set(client, "next.altstack.jp", true, &out); err != nil {
 		t.Fatalf("set(interactive) error = %v", err)
+	}
+	if !makesCanonical {
+		t.Error("set must tell the watch it was started to make the domain the canonical")
 	}
 	if !syncWaited {
 		t.Error("interactive set must still wait for the pre-watch sync")
@@ -823,7 +828,7 @@ func TestSetSIGINTDuringPreWatchSyncPrintsDetachCopyAndInterrupts(t *testing.T) 
 
 	prev := watchToLiveFn
 	t.Cleanup(func() { watchToLiveFn = prev })
-	watchToLiveFn = func(context.Context, APIClient, string, string, io.Writer) error {
+	watchToLiveFn = func(context.Context, APIClient, string, string, bool, io.Writer) error {
 		t.Fatal("watch must not start: SIGINT fired during the pre-watch sync")
 		return nil
 	}
@@ -880,13 +885,18 @@ func TestAddInteractiveStreamsToLive(t *testing.T) {
 		cnameRow(StateServing, "0gbr-1.c2.kamakiri-pages.site"),
 	}}
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0), step: time.Second}
-	watchToLiveFn = func(ctx context.Context, _ APIClient, siteID, domainName string, out io.Writer) error {
+	makesCanonical := true
+	watchToLiveFn = func(ctx context.Context, _ APIClient, siteID, domainName string, canonical bool, out io.Writer) error {
+		makesCanonical = canonical
 		return watchToLive(tc, siteID, domainName, out, testOpts(clk, ctx))
 	}
 
 	var out bytes.Buffer
 	if err := add(client, "next.altstack.jp", "redirect", 301, true, &out); err != nil {
 		t.Fatalf("add(interactive) error = %v", err)
+	}
+	if makesCanonical {
+		t.Error("add must not tell the watch it was started to make the domain the canonical")
 	}
 	if !syncWaited {
 		t.Error("interactive add must wait for the pre-watch sync")
@@ -935,7 +945,7 @@ func TestAddSIGINTDuringPreWatchSyncPrintsDetachCopyAndInterrupts(t *testing.T) 
 
 	prev := watchToLiveFn
 	t.Cleanup(func() { watchToLiveFn = prev })
-	watchToLiveFn = func(context.Context, APIClient, string, string, io.Writer) error {
+	watchToLiveFn = func(context.Context, APIClient, string, string, bool, io.Writer) error {
 		t.Fatal("watch must not start: SIGINT fired during the pre-watch sync")
 		return nil
 	}
@@ -1571,6 +1581,326 @@ func TestWatchClearsTheFrameBeforeAbortingOnARefusal(t *testing.T) {
 	})
 	if !errors.Is(err, api.ErrUpgradeRequired) {
 		t.Fatalf("runWatch error = %v, want the refusal returned bare", err)
+	}
+	if drawn == "" {
+		t.Fatal("the first poll must leave a frame on screen, or the rewind pins nothing")
+	}
+	want := drawn + rewind(strings.Count(drawn, "\n"))
+	if got := out.String(); got != want {
+		t.Errorf("output = %q, want the drawn frame rewound: %q", got, want)
+	}
+}
+
+// statusScript answers each status read with the next scripted answer and
+// refuses with api.ErrUpgradeRequired once the script is spent, so a watch that
+// does not stop where it should ends fast instead of polling on. It also counts
+// the poll intervals the watch asks its schedule for: the watch asks once before
+// every wait, so a count that has not moved between two reads proves no
+// interval was waited out between them.
+type statusScript struct {
+	answers         []statusAnswer
+	reads           int
+	scheduled       int
+	scheduledAtRead []int
+}
+
+type statusAnswer struct {
+	list *api.DomainList
+	err  error
+}
+
+func (s *statusScript) listDomains(string) (*api.DomainList, error) {
+	s.scheduledAtRead = append(s.scheduledAtRead, s.scheduled)
+	s.reads++
+	if s.reads > len(s.answers) {
+		return nil, api.ErrUpgradeRequired
+	}
+	a := s.answers[s.reads-1]
+	return a.list, a.err
+}
+
+func (s *statusScript) client() *mockClient {
+	return &mockClient{listDomainsFn: s.listDomains}
+}
+
+func (s *statusScript) opts(makesCanonical bool) watchOpts {
+	return watchOpts{
+		pollSchedule: func(time.Duration) time.Duration {
+			s.scheduled++
+			return time.Millisecond
+		},
+		now:            time.Now,
+		ctx:            context.Background(),
+		makesCanonical: makesCanonical,
+	}
+}
+
+// listing is a successful status read holding exactly these rows.
+func listing(rows ...api.Domain) statusAnswer {
+	return statusAnswer{list: &api.DomainList{Domains: rows}}
+}
+
+func failedRead(msg string) statusAnswer {
+	return statusAnswer{err: errors.New(msg)}
+}
+
+func repeatAnswer(a statusAnswer, n int) []statusAnswer {
+	out := make([]statusAnswer, n)
+	for i := range out {
+		out[i] = a
+	}
+	return out
+}
+
+// servingRow is a row already live on the site, with the given role.
+func servingRow(name, role string) api.Domain {
+	return api.Domain{Domain: name, Role: role, State: StateServing}
+}
+
+// A newer `domain set` replaced the watched host: the list no longer holds it
+// and shows another canonical. Waiting cannot bring it back, so the watch reads
+// once more at once and stops, naming the new canonical, rather than counting
+// the answers as failed reads and giving up on the failure budget much later.
+func TestWatchStopsAtOnceWhenTheDomainLeavesTheSite(t *testing.T) {
+	// Longer than the failure budget, so a watch that counts a missing domain as
+	// a failed read gives up on the budget before the script runs out.
+	s := &statusScript{answers: repeatAnswer(listing(servingRow("new.example.com", "canonical")), 12)}
+	var out bytes.Buffer
+	err := runWatch(s.client(), "site1", []string{"old.example.com"}, &out, s.opts(true))
+
+	var left *LeftSiteError
+	if !errors.As(err, &left) {
+		t.Fatalf("after %d reads err = %v, want a *LeftSiteError", s.reads, err)
+	}
+	if want := i18n.Tf("domain.err_left_site_canonical", "old.example.com", "new.example.com"); err.Error() != want {
+		t.Errorf("err.Error() = %q, want %q", err.Error(), want)
+	}
+	if s.reads != 2 {
+		t.Errorf("reads = %d, want 2: the first read that misses the domain and one confirming read", s.reads)
+	}
+	if len(s.scheduledAtRead) >= 2 && s.scheduledAtRead[1] != s.scheduledAtRead[0] {
+		t.Errorf("intervals scheduled before each read = %v: the confirming read must not wait out a poll interval", s.scheduledAtRead)
+	}
+	if errors.Is(err, ErrWatchInterrupted) {
+		t.Errorf("err = %v, must not read as an interrupt", err)
+	}
+	if strings.Contains(err.Error(), i18n.Tf("domain.err_status_fetch_give_up", 10)) {
+		t.Errorf("err = %v, must not be the failure-budget give-up", err)
+	}
+	if got := out.String(); got != "" {
+		t.Errorf("output = %q, want nothing: the stop is reported once, through the returned error", got)
+	}
+}
+
+// A confirming read that fails is a failed read like any other: it prints the
+// per-poll failure line and the watch polls on, here to live.
+func TestWatchFailedConfirmingReadIsAnOrdinaryFailure(t *testing.T) {
+	s := &statusScript{answers: []statusAnswer{
+		listing(servingRow("new.example.com", "canonical")),
+		failedRead("network is down"),
+		listing(servingRow("old.example.com", "alias")),
+	}}
+	var out bytes.Buffer
+	if err := runWatch(s.client(), "site1", []string{"old.example.com"}, &out, s.opts(true)); err != nil {
+		t.Fatalf("err = %v, want the watch to poll on to live", err)
+	}
+	if s.reads != 3 {
+		t.Errorf("reads = %d, want 3", s.reads)
+	}
+	failed := i18n.Tf("domain.status_fetch_failed", api.MapError(errors.New("network is down")))
+	if got := strings.Count(out.String(), failed); got != 1 {
+		t.Errorf("failure line printed %d times, want once:\n%s", got, out.String())
+	}
+	if !strings.Contains(out.String(), "✓ live: https://old.example.com") {
+		t.Errorf("the watch must reach live:\n%s", out.String())
+	}
+}
+
+// The first read that misses the domain leaves the failure count as it was, so
+// a confirming read that is the tenth failure in a row gives up as any tenth
+// failure does, with the last error being that failed read.
+func TestWatchFailedConfirmingReadCanExhaustTheBudget(t *testing.T) {
+	answers := repeatAnswer(failedRead("network is down"), 9)
+	answers = append(answers, listing(servingRow("new.example.com", "canonical")), failedRead("network is down"))
+	s := &statusScript{answers: answers}
+	var out bytes.Buffer
+	err := runWatch(s.client(), "site1", []string{"old.example.com"}, &out, s.opts(true))
+	if err == nil || !strings.HasPrefix(err.Error(), i18n.Tf("domain.err_status_fetch_give_up", 10)) {
+		t.Fatalf("err = %v, want the failure-budget give-up", err)
+	}
+	if !strings.Contains(errors.Unwrap(err).Error(), "network is down") {
+		t.Errorf("err = %v, want the failed confirming read as the last error", err)
+	}
+	if s.reads != 11 {
+		t.Errorf("reads = %d, want 11: nine failures, the miss, and the tenth failure", s.reads)
+	}
+}
+
+// One read that misses the domain followed by one that lists it is a passing
+// odd answer, not a stop: the watch carries on to its ordinary end.
+func TestWatchMissThenListedContinuesToLive(t *testing.T) {
+	s := &statusScript{answers: []statusAnswer{
+		listing(servingRow("new.example.com", "canonical")),
+		listing(servingRow("old.example.com", "canonical")),
+	}}
+	var out bytes.Buffer
+	if err := runWatch(s.client(), "site1", []string{"old.example.com"}, &out, s.opts(true)); err != nil {
+		t.Fatalf("err = %v, want live", err)
+	}
+	if s.reads != 2 {
+		t.Errorf("reads = %d, want 2", s.reads)
+	}
+	if !strings.Contains(out.String(), "✓ live: https://old.example.com") {
+		t.Errorf("the watch must reach live:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "status fetch failed") {
+		t.Errorf("a miss must not print a failure line:\n%s", out.String())
+	}
+}
+
+// A refusal on the confirming read returns as a refusal does anywhere in the
+// watch: bare, and with nothing printed before the upgrade message.
+func TestWatchRefusalOnTheConfirmingReadReturnsTheRefusal(t *testing.T) {
+	// The script is spent after the miss, so the confirming read is refused.
+	s := &statusScript{answers: []statusAnswer{listing(servingRow("new.example.com", "canonical"))}}
+	var out bytes.Buffer
+	err := runWatch(s.client(), "site1", []string{"old.example.com"}, &out, s.opts(true))
+	if !errors.Is(err, api.ErrUpgradeRequired) {
+		t.Fatalf("err = %v, want the version refusal", err)
+	}
+	if s.reads != 2 {
+		t.Errorf("reads = %d, want 2", s.reads)
+	}
+	if got := out.String(); got != "" {
+		t.Errorf("output = %q, want nothing printed before the upgrade message", got)
+	}
+}
+
+// Only `domain set` names the new canonical. The watch behind `domain add` and
+// the one behind `domain verify` stop with the plain message even when the list
+// shows another canonical, driven here through their real entry points.
+func TestWatchNotStartedBySetStopsWithThePlainMessage(t *testing.T) {
+	gone := listing(servingRow("new.example.com", "canonical"))
+	want := i18n.Tf("domain.err_left_site", "www.example.com")
+
+	t.Run("add", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		setupCredentials(t)
+		setupProjectConfig(t, "site123")
+		s := &statusScript{answers: repeatAnswer(gone, 2)}
+		client := s.client()
+		client.addDomainFn = func(_, _, _ string, _ int) (*api.Domain, error) {
+			return &api.Domain{Domain: "www.example.com", Role: "alias", SyncAttemptID: 1}, nil
+		}
+		client.getSiteFn = func(string) (*api.Site, error) {
+			return &api.Site{Sync: &api.Sync{LatestAttemptID: 1, Outcome: "ok"}}, nil
+		}
+		var out bytes.Buffer
+		err := add(client, "www.example.com", "alias", 0, true, &out)
+		var left *LeftSiteError
+		if !errors.As(err, &left) || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+		if s.reads != 2 {
+			t.Errorf("reads = %d, want 2", s.reads)
+		}
+	})
+
+	t.Run("verify", func(t *testing.T) {
+		s := &statusScript{answers: repeatAnswer(gone, 2)}
+		var out bytes.Buffer
+		err := watchVerifyCtx(context.Background(), s.client(), "site123", "www.example.com", &out)
+		var left *LeftSiteError
+		if !errors.As(err, &left) || err.Error() != want {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+		if s.reads != 2 {
+			t.Errorf("reads = %d, want 2", s.reads)
+		}
+	})
+}
+
+// A watch on several names stops when any one of them is gone, naming the
+// first absent one in the order watched. The multi-name watch never names a
+// canonical, even when the list holds one.
+func TestMultiWatchStopsWhenOneDomainIsGone(t *testing.T) {
+	s := &statusScript{answers: repeatAnswer(listing(servingRow("a.example.com", "canonical")), 2)}
+	var out bytes.Buffer
+	err := watchAllToLiveCtx(context.Background(), s.client(), "site1",
+		[]string{"a.example.com", "b.example.com", "c.example.com"}, &out)
+	var left *LeftSiteError
+	if !errors.As(err, &left) {
+		t.Fatalf("err = %v, want a *LeftSiteError", err)
+	}
+	if want := i18n.Tf("domain.err_left_site", "b.example.com"); err.Error() != want {
+		t.Errorf("err.Error() = %q, want %q", err.Error(), want)
+	}
+	if s.reads != 2 {
+		t.Errorf("reads = %d, want 2", s.reads)
+	}
+}
+
+// The confirming read is the one the stop reports on: the name and the
+// canonical come from it, not from the first read.
+func TestWatchStopReportsTheConfirmingRead(t *testing.T) {
+	s := &statusScript{answers: []statusAnswer{
+		listing(servingRow("a.example.com", "canonical")),
+		listing(servingRow("b.example.com", "canonical")),
+	}}
+	var out bytes.Buffer
+	err := runWatch(s.client(), "site1", []string{"a.example.com", "c.example.com"}, &out, s.opts(true))
+	if want := i18n.Tf("domain.err_left_site_canonical", "a.example.com", "b.example.com"); err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+}
+
+// With the role flag set but no canonical in the list, there is nothing to
+// name, so the plain message is used.
+func TestWatchFromSetWithNoCanonicalListedStopsWithThePlainMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []api.Domain
+	}{
+		{"an alias only", []api.Domain{servingRow("www.example.com", "alias")}},
+		{"an empty list", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &statusScript{answers: repeatAnswer(listing(tc.rows...), 2)}
+			var out bytes.Buffer
+			err := runWatch(s.client(), "site1", []string{"old.example.com"}, &out, s.opts(true))
+			if want := i18n.Tf("domain.err_left_site", "old.example.com"); err == nil || err.Error() != want {
+				t.Errorf("err = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// The stop lands on a clean terminal, as the version refusal does: a frame on
+// screen from an earlier poll is rewound before the watch returns.
+func TestWatchClearsTheFrameBeforeStoppingOnALeftSite(t *testing.T) {
+	var out bytes.Buffer
+	var drawn string
+	reads := 0
+	client := &mockClient{listDomainsFn: func(string) (*api.DomainList, error) {
+		reads++
+		if reads == 1 {
+			return &api.DomainList{Domains: []api.Domain{cnameRow(StateAwaitingDNS, "")}}, nil
+		}
+		if reads > 3 {
+			return nil, api.ErrUpgradeRequired
+		}
+		drawn = out.String()
+		return &api.DomainList{Domains: []api.Domain{servingRow("new.example.com", "canonical")}}, nil
+	}}
+	err := runWatch(client, "site1", []string{"next.altstack.jp"}, &out, watchOpts{
+		pollSchedule: func(time.Duration) time.Duration { return 0 },
+		now:          time.Now,
+		isTTY:        true,
+		ctx:          context.Background(),
+	})
+	var left *LeftSiteError
+	if !errors.As(err, &left) {
+		t.Fatalf("err = %v, want a *LeftSiteError", err)
 	}
 	if drawn == "" {
 		t.Fatal("the first poll must leave a frame on screen, or the rewind pins nothing")

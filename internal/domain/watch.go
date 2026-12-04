@@ -22,6 +22,24 @@ import (
 // the conventional interrupt exit code, never to 0 or 1.
 var ErrWatchInterrupted = errors.New("watch interrupted by signal")
 
+// LeftSiteError reports that a watched domain is no longer on the site: two
+// status reads in a row succeeded without listing it. It ends the watch, since
+// waiting cannot bring the domain back. Canonical names the site's canonical
+// domain when the watch was started to make Domain the canonical and the list
+// shows another one, and is empty otherwise. The CLI cannot tell a replaced
+// domain from a removed one, so the copy says only what the list shows.
+type LeftSiteError struct {
+	Domain    string
+	Canonical string
+}
+
+func (e *LeftSiteError) Error() string {
+	if e.Canonical != "" {
+		return i18n.Tf("domain.err_left_site_canonical", e.Domain, e.Canonical)
+	}
+	return i18n.Tf("domain.err_left_site", e.Domain)
+}
+
 const (
 	// The poll cadence loosens as a watch ages, purely as API-load hygiene for a
 	// watch that may stay open indefinitely; the copy never mentions it. The
@@ -104,6 +122,10 @@ type watchOpts struct {
 	// rate-limited or failed request is swallowed, the automatic checks continue
 	// regardless, and the watch is only a view.
 	reissue func()
+
+	// makesCanonical says the watch was started to make its domain the site's
+	// canonical. It only picks the copy when that domain leaves the site.
+	makesCanonical bool
 }
 
 // verifyReissueInterval is the floor on how often the `domain verify` watch asks
@@ -176,18 +198,20 @@ func derivePhase(d *api.Domain) watchPhase {
 func WatchToLive(client APIClient, siteID, domainName string, out io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return watchToLiveCtx(ctx, client, siteID, domainName, out)
+	return watchToLiveCtx(ctx, client, siteID, domainName, false, out)
 }
 
 // watchToLiveCtx runs the streamed go-live watch under a caller-owned
 // cancellable context, so one signal region can span a pre-watch wait and the
-// watch.
-func watchToLiveCtx(ctx context.Context, client APIClient, siteID, domainName string, out io.Writer) error {
+// watch. makesCanonical says the watch was started to make domainName the
+// site's canonical.
+func watchToLiveCtx(ctx context.Context, client APIClient, siteID, domainName string, makesCanonical bool, out io.Writer) error {
 	return watchToLive(client, siteID, domainName, out, watchOpts{
-		pollSchedule: defaultPollSchedule,
-		now:          time.Now,
-		isTTY:        isTerminalWriter(out),
-		ctx:          ctx,
+		pollSchedule:   defaultPollSchedule,
+		now:            time.Now,
+		isTTY:          isTerminalWriter(out),
+		ctx:            ctx,
+		makesCanonical: makesCanonical,
 	})
 }
 
@@ -232,19 +256,21 @@ func watchToLive(client APIClient, siteID, domainName string, out io.Writer, opt
 }
 
 // runWatch polls status until every watched domain is live, the context is
-// cancelled, a version refusal aborts it, or a transport error exhausts the
-// budget. There is no give-up timeout: a domain moving off an old host waits
-// out that record's TTL, which is routinely an hour and sometimes far longer,
-// and an arbitrary cutoff would abandon a watch while nothing is wrong. Ctrl-C
-// is always available, and an open watch reaches nothing outside our own API:
-// it never probes DNS or the edge itself.
+// cancelled, a version refusal aborts it, a watched domain is no longer on the
+// site, or a transport error exhausts the budget. There is no give-up timeout:
+// a domain moving off an old host waits out that record's TTL, which is
+// routinely an hour and sometimes far longer, and an arbitrary cutoff would
+// abandon a watch while nothing is wrong. Ctrl-C is always available, and an
+// open watch reaches nothing outside our own API: it never probes DNS or the
+// edge itself.
 //
 // The milestone timeline aggregates across the watched set: DNS commits only
 // once every record is correct, the cert spinner runs while any domain is still
 // issuing, and live commits only once every domain is serving.
 //
-// It returns nil when every domain went live, ErrWatchInterrupted on Ctrl-C,
-// and the underlying error on a transport or API failure.
+// It returns nil when every domain went live, ErrWatchInterrupted on Ctrl-C, a
+// *LeftSiteError when two reads in a row, the second taken at once, do not list
+// a watched domain, and the underlying error on a transport or API failure.
 func runWatch(client APIClient, siteID string, names []string, out io.Writer, opts watchOpts) error {
 	start := opts.now()
 	lastReissue := start
@@ -295,6 +321,20 @@ func runWatch(client APIClient, siteID string, names []string, out io.Writer, op
 
 	for {
 		rows, err := fetchDomains(client, siteID, names)
+		// A domain that left the site does not come back, so a read that no longer
+		// lists one is checked once more at once rather than after the poll
+		// interval: a single odd answer must not end the watch, and waiting would
+		// only delay the stop. The first such read is neither a failure nor a
+		// success for the budget below, so a server that alternates between that
+		// answer and a failed read still exhausts it.
+		var notListed *notListedError
+		if errors.As(err, &notListed) {
+			rows, err = fetchDomains(client, siteID, names)
+			if errors.As(err, &notListed) {
+				clear()
+				return leftSite(notListed, opts.makesCanonical)
+			}
+		}
 		now := opts.now()
 		interval := opts.pollSchedule(now.Sub(start))
 		if err != nil {
@@ -591,11 +631,24 @@ func transientStatus(d *api.Domain, phase watchPhase, elapsed string, slowCert, 
 	}
 }
 
+// notListedError is a status read that succeeded but does not list every
+// watched name. name is the first absent one in the order asked for, and
+// canonical is the canonical domain of the whole list the read returned, empty
+// when it holds none.
+type notListedError struct {
+	name      string
+	canonical string
+}
+
+func (e *notListedError) Error() string {
+	return i18n.Tf("domain.err_left_site", e.name)
+}
+
 // fetchDomains re-reads status, a pure read that triggers no probe, and returns
-// the rows for `names` in the requested order. A name missing from the list is
-// an error for the whole poll, which the caller's failure budget absorbs as the
-// brief blip it usually is, rather than a partial set the watch could declare
-// live.
+// the rows for `names` in the requested order. A read that succeeds without
+// listing every name returns a *notListedError instead of a partial set the
+// watch could declare live; any other failure is returned as the client
+// reported it.
 func fetchDomains(client APIClient, siteID string, names []string) ([]*api.Domain, error) {
 	list, err := client.ListDomains(siteID)
 	if err != nil {
@@ -610,11 +663,35 @@ func fetchDomains(client APIClient, siteID string, names []string) ([]*api.Domai
 	for _, n := range names {
 		d, ok := byName[n]
 		if !ok {
-			return nil, errors.New(i18n.Tf("domain.err_not_in_status", n))
+			return nil, &notListedError{name: n, canonical: canonicalOf(list.Domains)}
 		}
 		rows = append(rows, d)
 	}
 	return rows, nil
+}
+
+// canonicalOf returns the name of the canonical row in a status list, or ""
+// when the list has none.
+func canonicalOf(domains []api.Domain) string {
+	for _, d := range domains {
+		if d.Role == "canonical" {
+			return d.Domain
+		}
+	}
+	return ""
+}
+
+// leftSite is the error the watch stops on when a domain is no longer on the
+// site. The site's canonical is named only to a watch started to make the
+// absent domain the canonical, the one case where the user expected that domain
+// to hold the role; to a watch on an alias or a redirect the canonical says
+// nothing about where its domain went.
+func leftSite(n *notListedError, makesCanonical bool) *LeftSiteError {
+	e := &LeftSiteError{Domain: n.name}
+	if makesCanonical {
+		e.Canonical = n.canonical
+	}
+	return e
 }
 
 // humanizeWatchSpan renders a duration as `Ns`, `Nm`, or `NhMm`, truncating to

@@ -2101,6 +2101,49 @@ func TestCDNStatusSuccess(t *testing.T) {
 	}
 }
 
+// The requested pair is decoded into pointers because a zero is an answer of
+// its own (the cleanup has nothing left), distinct from the fields being
+// absent (an older server that does not report them).
+func TestCDNStatusDecodesTheRequestedCleanupPair(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		wantCount   *int
+		wantBlocked *int
+	}{
+		{"zero", `{"cdn_mode":"none","cleanup_orphan_count":1,"cleanup_requested_count":0,"cleanup_requested_blocked_count":0}`, intPtr(0), intPtr(0)},
+		{"pending", `{"cdn_mode":"none","cleanup_orphan_count":3,"cleanup_requested_count":2,"cleanup_requested_blocked_count":1}`, intPtr(2), intPtr(1)},
+		{"absent", `{"cdn_mode":"none","cleanup_orphan_count":1}`, nil, nil},
+	}
+	describe := func(p *int) string {
+		if p == nil {
+			return "absent"
+		}
+		return fmt.Sprint(*p)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			client := &Client{BaseURL: server.URL, APIKey: "kk_live_test", HTTPClient: http.DefaultClient}
+			result, err := client.CDNStatus("site123")
+			if err != nil {
+				t.Fatalf("CDNStatus() error = %v", err)
+			}
+			if got, want := describe(result.CleanupRequestedCount), describe(tc.wantCount); got != want {
+				t.Errorf("CleanupRequestedCount = %s, want %s", got, want)
+			}
+			if got, want := describe(result.CleanupRequestedBlockedCount), describe(tc.wantBlocked); got != want {
+				t.Errorf("CleanupRequestedBlockedCount = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 func TestPurgeCDNSuccess(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {

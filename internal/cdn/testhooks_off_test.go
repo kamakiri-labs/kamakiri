@@ -23,7 +23,7 @@ func TestWatchToLiveIgnoresSkipCertCheckEnvWithoutTag(t *testing.T) {
 	})
 	client := &scriptClient{frames: []*api.CDNStatusResponse{cf(CdnStateActive)}}
 	var out bytes.Buffer
-	if err := WatchToLive(client, "s1", "cloudflare", &out); err != nil {
+	if err := WatchToLive(client, "s1", "cloudflare", 0, &out); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"example.com"}; !slices.Equal(probed, want) {

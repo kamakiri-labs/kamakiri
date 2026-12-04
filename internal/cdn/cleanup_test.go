@@ -73,13 +73,10 @@ func TestCleanupWaitsUntilGone(t *testing.T) {
 		cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
 			return &api.CDNCleanupResponse{OrphanCount: 2}, nil
 		},
-		cdnStatusFn: func(string) (*api.CDNStatusResponse, error) {
-			polls++
-			if polls < 2 {
-				return &api.CDNStatusResponse{CleanupOrphanCount: 2}, nil
-			}
-			return &api.CDNStatusResponse{CleanupOrphanCount: 0}, nil
-		},
+		cdnStatusFn: boundedStatus(&polls,
+			&api.CDNStatusResponse{CleanupOrphanCount: 2},
+			&api.CDNStatusResponse{CleanupOrphanCount: 0},
+		),
 	}
 
 	var out bytes.Buffer
@@ -98,21 +95,258 @@ func TestCleanupWaitsUntilGone(t *testing.T) {
 	assertCleanCopy(t, got)
 }
 
+func intPtr(n int) *int { return &n }
+
+// boundedStatus plays the scripted answers in order and then refuses every
+// later poll, which ends the wait on the next read. A wait that should have
+// ended on the script therefore fails instead of polling for ever.
+func boundedStatus(polls *int, script ...*api.CDNStatusResponse) func(string) (*api.CDNStatusResponse, error) {
+	return func(string) (*api.CDNStatusResponse, error) {
+		*polls++
+		if *polls > len(script) {
+			return nil, api.ErrUpgradeRequired
+		}
+		return script[*polls-1], nil
+	}
+}
+
+// A cleanup covers only the resources that were orphaned when it was asked
+// for. One orphaned after that keeps the orphan count up, so the wait has to
+// end on the requested count or it would never end at all.
+func TestCleanupWaitEndsWhenTheRequestedResourcesAreGone(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProjectConfig(t, "site123")
+	fastPolls(t)
+
+	var polls int
+	client := &mockClient{
+		cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
+			return &api.CDNCleanupResponse{OrphanCount: 1}, nil
+		},
+		cdnStatusFn: boundedStatus(&polls,
+			&api.CDNStatusResponse{CleanupOrphanCount: 2, CleanupRequestedCount: intPtr(1), CleanupRequestedBlockedCount: intPtr(0)},
+			&api.CDNStatusResponse{CleanupOrphanCount: 1, CleanupRequestedCount: intPtr(0), CleanupRequestedBlockedCount: intPtr(0)},
+		),
+	}
+
+	var out bytes.Buffer
+	if err := Cleanup(client, false, &out); err != nil {
+		t.Fatalf("err = %v, want the wait to end in success once the requested count is zero; output: %q", err, out.String())
+	}
+	if polls != 2 {
+		t.Errorf("polls = %d, want 2: the wait must end on the answer whose requested count is zero", polls)
+	}
+	got := out.String()
+	if want := i18n.Tf("cdn.cleanup_working", 1) + i18n.T("cdn.cleanup_done") + "\n"; !strings.HasPrefix(got, want) {
+		t.Errorf("output = %q, want it to open with %q", got, want)
+	}
+	assertCleanCopy(t, got)
+}
+
+// The blocked rule reads the requested pair too. Here the one resource the
+// cleanup covers is blocked while a later orphan is still retryable, so the
+// orphan pair alone would keep the wait open on a resource it does not cover.
+func TestCleanupBlockedOnTheRequestedPair(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProjectConfig(t, "site123")
+	fastPolls(t)
+
+	var polls int
+	client := &mockClient{
+		cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
+			return &api.CDNCleanupResponse{OrphanCount: 1}, nil
+		},
+		cdnStatusFn: boundedStatus(&polls,
+			&api.CDNStatusResponse{CleanupOrphanCount: 2, CleanupBlockedCount: 0, CleanupRequestedCount: intPtr(1), CleanupRequestedBlockedCount: intPtr(1)},
+		),
+	}
+
+	var out bytes.Buffer
+	err := Cleanup(client, false, &out)
+	if !errors.Is(err, ErrCdnReported) {
+		t.Fatalf("err = %v, want ErrCdnReported", err)
+	}
+	if !strings.Contains(err.Error(), i18n.T("cdn.err_cleanup_blocked")) {
+		t.Errorf("err = %v, want the blocked error", err)
+	}
+	if polls != 1 {
+		t.Errorf("polls = %d, want 1: the blocked answer must end the wait immediately", polls)
+	}
+	got := out.String()
+	want := i18n.Tf("cdn.cleanup_working", 1) + i18n.T("cdn.cleanup_blocked") + "\n" +
+		i18n.T("cdn.cleanup_blocked_reason") + "\n" +
+		i18n.T("cdn.cleanup_blocked_fix") + "\n"
+	if got != want {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+	assertCleanCopy(t, got)
+}
+
+// An older server sends no requested pair, and there a cleanup covers every
+// orphan: the wait reads the orphan pair, and an absent requested count must
+// not read as a finished cleanup.
+func TestCleanupWithoutTheRequestedPairFollowsTheOrphanPair(t *testing.T) {
+	t.Run("done", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		setupCredentials(t)
+		setupProjectConfig(t, "site123")
+		fastPolls(t)
+
+		var polls int
+		client := &mockClient{
+			cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
+				return &api.CDNCleanupResponse{OrphanCount: 2}, nil
+			},
+			cdnStatusFn: boundedStatus(&polls,
+				&api.CDNStatusResponse{CleanupOrphanCount: 1},
+				&api.CDNStatusResponse{CleanupOrphanCount: 0},
+			),
+		}
+
+		var out bytes.Buffer
+		if err := Cleanup(client, false, &out); err != nil {
+			t.Fatalf("err = %v, want success; output: %q", err, out.String())
+		}
+		if polls != 2 {
+			t.Errorf("polls = %d, want 2: an orphan still standing must keep the wait open", polls)
+		}
+		if got, want := out.String(), i18n.Tf("cdn.cleanup_working", 2)+i18n.T("cdn.cleanup_done")+"\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("blocked", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		setupCredentials(t)
+		setupProjectConfig(t, "site123")
+		fastPolls(t)
+
+		var polls int
+		client := &mockClient{
+			cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
+				return &api.CDNCleanupResponse{OrphanCount: 2}, nil
+			},
+			cdnStatusFn: boundedStatus(&polls,
+				&api.CDNStatusResponse{CleanupOrphanCount: 2, CleanupBlockedCount: 1},
+				&api.CDNStatusResponse{CleanupOrphanCount: 1, CleanupBlockedCount: 1},
+			),
+		}
+
+		var out bytes.Buffer
+		err := Cleanup(client, false, &out)
+		if !errors.Is(err, ErrCdnReported) || !strings.Contains(err.Error(), i18n.T("cdn.err_cleanup_blocked")) {
+			t.Fatalf("err = %v, want the reported blocked error", err)
+		}
+		if polls != 2 {
+			t.Errorf("polls = %d, want 2: the wait must end on the answer where every orphan left is blocked", polls)
+		}
+		if got := out.String(); !strings.Contains(got, i18n.T("cdn.cleanup_blocked_reason")) {
+			t.Errorf("missing blocked copy in: %q", got)
+		}
+	})
+}
+
+// A server that sends only one field of the requested pair is read as sending
+// neither: the pair is used together or not at all.
+func TestCleanupWithOnlyOneRequestedFieldFollowsTheOrphanPair(t *testing.T) {
+	cases := []struct {
+		name   string
+		status *api.CDNStatusResponse
+	}{
+		{"count only", &api.CDNStatusResponse{CleanupOrphanCount: 1, CleanupBlockedCount: 1, CleanupRequestedCount: intPtr(0)}},
+		{"blocked count only", &api.CDNStatusResponse{CleanupOrphanCount: 1, CleanupBlockedCount: 1, CleanupRequestedBlockedCount: intPtr(0)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setupCredentials(t)
+			setupProjectConfig(t, "site123")
+			fastPolls(t)
+
+			var polls int
+			client := &mockClient{
+				cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
+					return &api.CDNCleanupResponse{OrphanCount: 1}, nil
+				},
+				cdnStatusFn: boundedStatus(&polls, tc.status),
+			}
+
+			var out bytes.Buffer
+			err := Cleanup(client, false, &out)
+			if !errors.Is(err, ErrCdnReported) || !strings.Contains(err.Error(), i18n.T("cdn.err_cleanup_blocked")) {
+				t.Fatalf("err = %v, want the reported blocked error from the orphan pair; output: %q", err, out.String())
+			}
+			if polls != 1 {
+				t.Errorf("polls = %d, want 1", polls)
+			}
+		})
+	}
+}
+
+// A resource orphaned after the cleanup was asked for is not deleted by it, so
+// a finished wait says how many such resources remain and that another run
+// deletes them, rather than letting "done." read as nothing left.
+func TestCleanupDoneNamesTheOrphansItDidNotCover(t *testing.T) {
+	cases := []struct {
+		name  string
+		final *api.CDNStatusResponse
+		tail  string
+	}{
+		{
+			name:  "others remain",
+			final: &api.CDNStatusResponse{CleanupOrphanCount: 2, CleanupRequestedCount: intPtr(0), CleanupRequestedBlockedCount: intPtr(0)},
+			tail:  "2 CDN resource(s) still awaiting cleanup; run `kamakiri cdn cleanup` again to delete them.\n",
+		},
+		{
+			name:  "none remain",
+			final: &api.CDNStatusResponse{CleanupOrphanCount: 0, CleanupRequestedCount: intPtr(0), CleanupRequestedBlockedCount: intPtr(0)},
+			tail:  "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setupCredentials(t)
+			setupProjectConfig(t, "site123")
+			fastPolls(t)
+
+			var polls int
+			client := &mockClient{
+				cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
+					return &api.CDNCleanupResponse{OrphanCount: 1}, nil
+				},
+				cdnStatusFn: boundedStatus(&polls, tc.final),
+			}
+
+			var out bytes.Buffer
+			if err := Cleanup(client, false, &out); err != nil {
+				t.Fatalf("err = %v, want success; output: %q", err, out.String())
+			}
+			got := out.String()
+			if want := "Cleaning up 1 orphaned CDN resource(s)... done.\n" + tc.tail; got != want {
+				t.Errorf("output = %q, want %q", got, want)
+			}
+			assertCleanCopy(t, got)
+		})
+	}
+}
+
 func TestCleanupBlockedTerminal(t *testing.T) {
 	t.Chdir(t.TempDir())
 	setupCredentials(t)
 	setupProjectConfig(t, "site123")
 	fastPolls(t)
 
-	polls := 0
+	var polls int
 	client := &mockClient{
 		cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
 			return &api.CDNCleanupResponse{OrphanCount: 2}, nil
 		},
-		cdnStatusFn: func(string) (*api.CDNStatusResponse, error) {
-			polls++
-			return &api.CDNStatusResponse{CleanupOrphanCount: 2, CleanupBlockedCount: 2}, nil
-		},
+		cdnStatusFn: boundedStatus(&polls,
+			&api.CDNStatusResponse{CleanupOrphanCount: 2, CleanupBlockedCount: 2},
+		),
 	}
 
 	var out bytes.Buffer
@@ -148,10 +382,9 @@ func TestCleanupInterruptStopsAndPropagatesSentinel(t *testing.T) {
 		cleanupCDNFn: func(string) (*api.CDNCleanupResponse, error) {
 			return &api.CDNCleanupResponse{OrphanCount: 2}, nil
 		},
-		cdnStatusFn: func(string) (*api.CDNStatusResponse, error) {
-			polls++
-			return &api.CDNStatusResponse{CleanupOrphanCount: 2}, nil
-		},
+		cdnStatusFn: boundedStatus(&polls,
+			&api.CDNStatusResponse{CleanupOrphanCount: 2},
+		),
 	}
 
 	var out bytes.Buffer

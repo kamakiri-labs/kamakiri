@@ -38,5 +38,5 @@ func Verify(client APIClient, out io.Writer) error {
 		return nil
 	}
 
-	return WatchToLive(client, config.ID, status.CDNMode, out)
+	return WatchToLive(client, config.ID, status.CDNMode, 0, out)
 }

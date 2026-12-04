@@ -178,6 +178,49 @@ func TestSwitchCloudflareToWebAccelComposes(t *testing.T) {
 	assertCleanCopy(t, got)
 }
 
+// The WebAccel leg of a switch tells the watch which sync attempt its request
+// queued, so a stop reason in the leg's first frame is held until it finishes.
+func TestSwitchToWebAccelHoldsFirstFrameForQueuedAttempt(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProjectConfig(t, "site123")
+	skipCertGate(t)
+	forceSwitchStreamable(t)
+	stubSignalCtxBackground(t)
+
+	cfLive := &api.CDNStatusResponse{CDNMode: "cloudflare", Provider: "cloudflare", Domains: []api.CDNDomainStatus{
+		{Domain: "shop.example.com", CdnState: CdnStateActive, DnsVerdict: "correct"}}}
+	client := &scriptClient{frames: []*api.CDNStatusResponse{cfLive}}
+	client.t = t
+	client.setCDNFn = func(_, mode string) (*api.CDNSetResponse, error) {
+		return &api.CDNSetResponse{CDNMode: mode, SyncAttemptID: 1}, nil
+	}
+	client.listDomainsFn = func(string) (*api.DomainList, error) {
+		return &api.DomainList{Domains: []api.Domain{{Domain: "shop.example.com", Role: "canonical"}}}, nil
+	}
+	client.setCDNWebAccelFn = func(_, _, _ string) (*api.CDNSetResponse, error) {
+		// The apex warning reads one frame before the watch does.
+		client.frames = []*api.CDNStatusResponse{{}, waMismatchFrame(), waLiveFrame()}
+		client.n = 0
+		return &api.CDNSetResponse{CDNMode: "webaccel", SyncAttemptID: heldAttemptID}, nil
+	}
+	client.getSiteFn = func(id string) (*api.Site, error) {
+		return &api.Site{ID: id, Sync: attemptOK}, nil
+	}
+
+	var out bytes.Buffer
+	if err := SetWebAccel(client, WebAccelOptions{Token: "t", Secret: "s"}, false, nil, &out); err != nil {
+		t.Fatalf("err = %v\n%s", err, out.String())
+	}
+	got := out.String()
+	if strings.Contains(got, "cannot complete") {
+		t.Errorf("the first frame predates the queued attempt and must not be reported:\n%s", got)
+	}
+	if !strings.Contains(got, "live via WebAccel") {
+		t.Errorf("missing live line:\n%s", got)
+	}
+}
+
 // The refusal has to land before anything is written, or the site would be torn
 // off a working provider for a switch that can never complete.
 func TestSwitchToCloudflareRefusedOnApex(t *testing.T) {

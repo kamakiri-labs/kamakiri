@@ -336,7 +336,7 @@ func setWebAccelWithReader(client APIClient, opts WebAccelOptions, noWait bool, 
 		return nil
 	}
 
-	return WatchToLive(client, config.ID, "webaccel", out)
+	return WatchToLive(client, config.ID, "webaccel", result.SyncAttemptID, out)
 }
 
 // switchToWebAccel composes a Cloudflare to WebAccel switch as one streamed
@@ -359,7 +359,7 @@ func switchToWebAccel(client APIClient, siteID string, priorStatus *api.CDNStatu
 			if status, sErr := client.CDNStatus(siteID); sErr == nil {
 				warnApexEligibility(out, status)
 			}
-			return WatchToLiveCtx(ctx, client, siteID, "webaccel", out)
+			return WatchToLiveCtx(ctx, client, siteID, "webaccel", result.SyncAttemptID, out)
 		}, out)
 }
 

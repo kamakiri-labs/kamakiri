@@ -986,6 +986,40 @@ func TestSetWebAccelNoWaitFalseBlocksUntilActive(t *testing.T) {
 	assertCleanCopy(t, got)
 }
 
+// The watch is told which sync attempt this run's request queued, so a stop
+// reason in its first frame is held until that attempt has finished.
+func TestSetWebAccelHoldsFirstFrameForQueuedAttempt(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProjectConfig(t, "site123")
+	skipCertGate(t)
+
+	client := &scriptClient{frames: []*api.CDNStatusResponse{{}}}
+	client.t = t
+	client.setCDNWebAccelFn = func(_, _, _ string) (*api.CDNSetResponse, error) {
+		// The apex warning reads one frame before the watch does.
+		client.frames = []*api.CDNStatusResponse{{}, waMismatchFrame(), waLiveFrame()}
+		client.n = 0
+		return &api.CDNSetResponse{CDNMode: "webaccel", SyncAttemptID: heldAttemptID}, nil
+	}
+	client.scriptSites(siteAnswer{sync: attemptOK})
+
+	var out bytes.Buffer
+	if err := setWebAccelWithReader(client, WebAccelOptions{Token: "t", Secret: "s"}, false, nil, &out, stubReader); err != nil {
+		t.Fatalf("err = %v\n%s", err, out.String())
+	}
+	got := out.String()
+	if strings.Contains(got, "cannot complete") {
+		t.Errorf("the first frame predates the queued attempt and must not be reported:\n%s", got)
+	}
+	if !strings.Contains(got, "live via WebAccel") {
+		t.Errorf("missing live line:\n%s", got)
+	}
+	if client.getSiteCalls != 1 {
+		t.Errorf("GetSite called %d times, want 1", client.getSiteCalls)
+	}
+}
+
 func TestSetWebAccelWithApexPending(t *testing.T) {
 	t.Chdir(t.TempDir())
 	setupCredentials(t)

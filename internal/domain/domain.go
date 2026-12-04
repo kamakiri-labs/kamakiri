@@ -672,6 +672,9 @@ type syncOpts struct {
 	verb             syncVerb
 	showInstructions bool
 	watch            bool
+	// makesCanonical says the watch is there to make the domain the site's
+	// canonical, which `domain set` alone does.
+	makesCanonical bool
 }
 
 // ourSideStartLine is the in-progress line the our-side wait opens on.
@@ -727,7 +730,7 @@ func interactiveSync(ctx context.Context, client APIClient, siteID, domainName s
 	}
 
 	if opts.watch {
-		return watchToLiveFn(ctx, client, siteID, domainName, out)
+		return watchToLiveFn(ctx, client, siteID, domainName, opts.makesCanonical, out)
 	}
 	return nil
 }
@@ -833,7 +836,7 @@ func (e *ourSideError) Is(target error) bool { return target == ErrOurSideShown 
 // with the record and the resume hint and no cursor control.
 //
 // Exit codes: 0 live, the conventional interrupt code on Ctrl-C, non-zero on a
-// transport or API error.
+// transport or API error and when the domain is no longer on the site.
 func Set(client APIClient, domainName string, noWait bool, out io.Writer) error {
 	interactive := !noWait && isTerminalWriter(out)
 	return set(client, domainName, interactive, out)
@@ -865,7 +868,7 @@ func set(client APIClient, domainName string, interactive bool, out io.Writer) e
 	defer stop()
 
 	return interactiveSync(ctx, client, config.ID, domain.Domain, domain.SyncAttemptID, domain,
-		syncOpts{verb: syncVerbLink, showInstructions: true, watch: true}, out)
+		syncOpts{verb: syncVerbLink, showInstructions: true, watch: true, makesCanonical: true}, out)
 }
 
 var signalCtx = func() (context.Context, context.CancelFunc) {

@@ -75,6 +75,10 @@ type cdnWatchOpts struct {
 	// certCheck probes one public host, returning nil once a trusted certificate
 	// is served and the response is not an edge error. A nil one skips the gate.
 	certCheck func(ctx context.Context, host, mode string) error
+
+	// sinceAttemptID is the sync attempt this run's request queued, or zero
+	// when the run queued none.
+	sinceAttemptID int64
 }
 
 // isTerminalWriter reports whether the renderer may rewind the cursor. A pipe
@@ -361,26 +365,32 @@ func primaryRecords(rs []api.DNSRecord) []api.DNSRecord {
 
 // WatchToLive runs the CDN go-live watch under a context of its own. A provider
 // switch uses WatchToLiveCtx instead, so one interrupt covers both its legs.
-func WatchToLive(client APIClient, siteID, mode string, out io.Writer) error {
+//
+// sinceAttemptID is the sync attempt the caller's request queued, or zero when
+// it queued none. With one, the watch reports a reason to stop only from a
+// status read after that attempt has finished.
+func WatchToLive(client APIClient, siteID, mode string, sinceAttemptID int64, out io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return WatchToLiveCtx(ctx, client, siteID, mode, out)
+	return WatchToLiveCtx(ctx, client, siteID, mode, sinceAttemptID, out)
 }
 
 // WatchToLiveCtx runs the go-live watch under a caller-supplied context, so a
-// switch can put both of its legs under one interrupt region.
-func WatchToLiveCtx(ctx context.Context, client APIClient, siteID, mode string, out io.Writer) error {
+// switch can put both of its legs under one interrupt region. sinceAttemptID is
+// as for WatchToLive.
+func WatchToLiveCtx(ctx context.Context, client APIClient, siteID, mode string, sinceAttemptID int64, out io.Writer) error {
 	certCheck := liveCertCheck
 	if testhooks.Getenv(EnvSkipCertCheck) != "" {
 		certCheck = nil
 	}
 
 	return watchToLive(client, siteID, mode, out, cdnWatchOpts{
-		pollSchedule: defaultCdnPollSchedule,
-		now:          time.Now,
-		isTTY:        isTerminalWriter(out),
-		ctx:          ctx,
-		certCheck:    certCheck,
+		pollSchedule:   defaultCdnPollSchedule,
+		now:            time.Now,
+		isTTY:          isTerminalWriter(out),
+		ctx:            ctx,
+		certCheck:      certCheck,
+		sinceAttemptID: sinceAttemptID,
 	})
 }
 
@@ -398,9 +408,17 @@ var liveCertCheck = httpsHeadCertCheck
 
 // watchToLive polls until every content-serving row settles, a row this run
 // stops on appears, the user interrupts, a version refusal aborts it, or the
-// status endpoint fails past its budget. There is no give-up timeout by design:
-// an interrupt is always available and a re-run resumes from wherever the site
-// actually is. A degraded site returns nil, since it serves.
+// status or site reads fail past their shared budget. There is no give-up
+// timeout by design: an interrupt is always available and a re-run resumes
+// from wherever the site actually is. A degraded site returns nil, since it
+// serves.
+//
+// When opts.sinceAttemptID names the sync attempt this run's request queued, a
+// row this run stops on is acted on only once that attempt is seen finished,
+// read from the site; until then the frame carrying it is skipped whole. Once
+// the attempt is seen finished the site is not read again. That wait has no
+// bound of its own either: an attempt whose worker died stays running until
+// the server marks it, and the run prints nothing new in the meantime.
 func watchToLive(client APIClient, siteID, mode string, out io.Writer, opts cdnWatchOpts) error {
 	start := opts.now()
 	provider := ProviderLabel(mode)
@@ -441,12 +459,45 @@ func watchToLive(client APIClient, siteID, mode string, out io.Writer, opts cdnW
 	}
 
 	consecutiveFailures := 0
+	passFinished := false
 	for {
 		status, err := client.CDNStatus(siteID)
 		now := opts.now()
 		interval := opts.pollSchedule(now.Sub(start))
 
-		if err != nil {
+		var s cdnSnapshot
+		held := false
+		if err == nil {
+			s = deriveCdnPhase(status, mode)
+
+			// Until the sync attempt this run's request queued has finished, a
+			// stop reason can be left over from an earlier attempt that read the
+			// customer's records before they corrected them, and stopping on it
+			// would send them to fix what they just fixed. Such a frame is held:
+			// nothing is printed for it and the loop polls again. Frames with no
+			// stop reason are never held, so a run that meets none makes the
+			// same requests and prints the same bytes as a run that queued
+			// nothing.
+			if opts.sinceAttemptID != 0 && !passFinished && len(s.cliTerminal) > 0 {
+				var finished bool
+				finished, err = queuedAttemptFinished(client, siteID, opts.sinceAttemptID)
+				if err == nil && finished {
+					// Re-read at once, so the verdict comes from a frame read
+					// after the attempt finished.
+					consecutiveFailures = 0
+					passFinished = true
+					continue
+				}
+				held = true
+			}
+		}
+
+		switch {
+		case err != nil:
+			// A failed status read and a failed site read spend the same
+			// budget, and a successful status read does not refill it while the
+			// site read after it keeps failing.
+			//
 			// A refused version is refused on every poll, and the give-up copy
 			// points at `kamakiri status`, which the same floor refuses. The frame
 			// is cleared so the upgrade message lands on a clean terminal.
@@ -462,9 +513,10 @@ func watchToLive(client APIClient, siteID, mode string, out io.Writer, opts cdnW
 					i18n.Tf("cdn.err_status_fetch_give_up", consecutiveFailures),
 					api.MapError(err))
 			}
-		} else {
+		case held:
 			consecutiveFailures = 0
-			s := deriveCdnPhase(status, mode)
+		default:
+			consecutiveFailures = 0
 
 			// Before the wait branch: a stuck domain alongside a sibling that is
 			// legitimately waiting leaves pending() above zero, and the loop would
@@ -581,6 +633,21 @@ func watchToLive(client APIClient, siteID, mode string, out io.Writer, opts cdnW
 		case <-time.After(interval):
 		}
 	}
+}
+
+// queuedAttemptFinished reports whether the sync attempt this run's request
+// queued, or a later one, has reached an outcome. An attempt that ended in
+// error counts as finished: waiting for a retry after a failed attempt could
+// wait indefinitely on a failure that repeats.
+func queuedAttemptFinished(client APIClient, siteID string, sinceAttemptID int64) (bool, error) {
+	site, err := client.GetSite(siteID)
+	if err != nil {
+		return false, err
+	}
+	if site.Sync == nil || site.Sync.LatestAttemptID < sinceAttemptID {
+		return false, nil
+	}
+	return site.Sync.Outcome == "ok" || site.Sync.Outcome == "error", nil
 }
 
 // waMilestonesDone records which WebAccel milestones the loop already printed,

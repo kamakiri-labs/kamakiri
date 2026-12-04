@@ -85,7 +85,7 @@ func SetMode(client APIClient, mode string, noWait bool, out io.Writer) error {
 		fmt.Fprintln(out, i18n.T("cdn.change_queued_verify"))
 		return nil
 	}
-	return WatchToLive(client, config.ID, mode, out)
+	return WatchToLive(client, config.ID, mode, 0, out)
 }
 
 // switchToCloudflare composes a WebAccel to Cloudflare switch as one streamed
@@ -118,7 +118,7 @@ func switchToCloudflare(client APIClient, siteID string, priorStatus *api.CDNSta
 			fmt.Fprintln(out, i18n.Tf("cdn.set_mode_done", ProviderLabel("cloudflare")))
 			WriteApexARecordsBlock(out, result.ApexARecordsToUpdate)
 			WriteApexARecordsPendingBlock(out, result.ApexARecordsPending)
-			if err := WatchToLiveCtx(ctx, client, siteID, "cloudflare", out); err != nil {
+			if err := WatchToLiveCtx(ctx, client, siteID, "cloudflare", 0, out); err != nil {
 				return err
 			}
 			writeSwitchWebAccelCleanupLine(out, priorStatus)

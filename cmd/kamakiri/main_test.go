@@ -40,6 +40,8 @@ func TestDomainExitCode(t *testing.T) {
 		{"Ctrl-C (plain unset/remove wait)", syncwait.ErrInterrupted, 130, false},
 		{"Ctrl-C (plain unset/remove wait) wrapped", fmt.Errorf("x: %w", syncwait.ErrInterrupted), 130, false},
 		{"our-side failure (✗ already on stdout)", fmt.Errorf("boom: %w", domain.ErrOurSideShown), 1, false},
+		// Nothing printed the stop on stdout, so the message is echoed.
+		{"watched domain no longer on the site", &domain.LeftSiteError{Domain: "old.example.com", Canonical: "new.example.com"}, 1, true},
 		{"transport / API error", errors.New("connection refused"), 1, true},
 	}
 	for _, c := range cases {
@@ -109,6 +111,9 @@ func TestCdnExitCode(t *testing.T) {
 		// already closed its line, so nothing is echoed.
 		{"Ctrl-C at a WebAccel prompt", cdn.ErrInterrupted, 130, false},
 		{"Ctrl-C at a WebAccel prompt wrapped", fmt.Errorf("x: %w", cdn.ErrInterrupted), 130, false},
+		// `cdn none` watches its domains through the domain package, so a domain
+		// that left the site mid-watch reaches here too.
+		{"watched domain no longer on the site (cdn none)", &domain.LeftSiteError{Domain: "www.example.com"}, 1, true},
 		{"transport / API error", errors.New("connection refused"), 1, true},
 	}
 	for _, c := range cases {

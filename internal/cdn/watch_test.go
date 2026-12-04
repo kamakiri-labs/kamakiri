@@ -20,19 +20,63 @@ import (
 func rewind(n int) string { return fmt.Sprintf("\033[%dA\033[J", n) }
 
 // scriptClient drives the watch with a fixed sequence of status frames; the
-// last one repeats once the script runs out.
+// last one repeats once the script runs out. statusCalls counts the reads.
 type scriptClient struct {
 	mockClient
-	frames []*api.CDNStatusResponse
-	n      int
+	frames      []*api.CDNStatusResponse
+	n           int
+	statusCalls int
+	// statusErr, when set, fails the status read for which it returns an error,
+	// given the read's 1-based number; the script does not advance on a failure.
+	statusErr func(call int) error
+	// t, when set, is told of a runaway watch; without it a runaway panics.
+	t *testing.T
 }
 
+// maxScriptedStatusReads is far above what any test needs. A watch that reads
+// status past it is spinning without ever reaching its wait, which the test
+// context cannot stop.
+const maxScriptedStatusReads = 1000
+
 func (s *scriptClient) CDNStatus(string) (*api.CDNStatusResponse, error) {
+	s.statusCalls++
+	if s.statusCalls > maxScriptedStatusReads {
+		msg := fmt.Sprintf("the watch read status over %d times: it is spinning without waiting between reads", maxScriptedStatusReads)
+		if s.t == nil {
+			panic(msg)
+		}
+		s.t.Error(msg)
+		return nil, errors.New(msg)
+	}
+	if s.statusErr != nil {
+		if err := s.statusErr(s.statusCalls); err != nil {
+			return nil, err
+		}
+	}
 	f := s.frames[s.n]
 	if s.n < len(s.frames)-1 {
 		s.n++
 	}
 	return f, nil
+}
+
+// siteAnswer is one scripted GetSite reply: the site's latest sync attempt, or
+// an error.
+type siteAnswer struct {
+	sync *api.Sync
+	err  error
+}
+
+// scriptSites scripts GetSite to give one answer per call, the last repeating
+// once the script runs out.
+func (s *scriptClient) scriptSites(answers ...siteAnswer) {
+	s.getSiteFn = func(id string) (*api.Site, error) {
+		a := answers[min(s.getSiteCalls, len(answers))-1]
+		if a.err != nil {
+			return nil, a.err
+		}
+		return &api.Site{ID: id, Sync: a.sync}, nil
+	}
 }
 
 // setLiveCertCheck replaces the probe the production watch hands its gate, for
@@ -697,6 +741,386 @@ func TestWatchWebAccelTerminalBeatsWaitingSibling(t *testing.T) {
 		t.Errorf("enable-failed-post-verify must point to `cdn none` to revert: %q", got)
 	}
 	assertCleanCopy(t, got)
+}
+
+const (
+	// heldAttemptID is the sync attempt the runs below queued.
+	heldAttemptID   = 42
+	waHeldSubdomain = "ou8mw1sw.user.webaccel.jp"
+)
+
+var (
+	attemptRunning = &api.Sync{LatestAttemptID: heldAttemptID, Outcome: "running"}
+	attemptEarlier = &api.Sync{LatestAttemptID: heldAttemptID - 1, Outcome: "ok"}
+	attemptOK      = &api.Sync{LatestAttemptID: heldAttemptID, Outcome: "ok"}
+	attemptErrored = &api.Sync{LatestAttemptID: heldAttemptID, Outcome: "error", Error: "webaccel_api_unavailable"}
+)
+
+func waMismatchFrame() *api.CDNStatusResponse {
+	return waFrame(waLatches{state: CdnStateAwaitingVerification,
+		health:    api.CdnHealth{Verdict: CdnVerdictUnverified, Reason: "webaccel_txt_mismatch"},
+		subdomain: waHeldSubdomain, ownershipStatus: "mismatch", recs: []api.DNSRecord{waOwnRec}})
+}
+
+func waVerifiedFrame() *api.CDNStatusResponse {
+	return waFrame(waLatches{state: CdnStateAwaitingVerification, subdomain: waHeldSubdomain,
+		ownershipStatus: "verified", enabledAt: "t"})
+}
+
+func waLiveFrame() *api.CDNStatusResponse {
+	return waFrame(waLatches{state: CdnStateActive, subdomain: waHeldSubdomain,
+		ownershipStatus: "verified", enabledAt: "t", routedAt: "t"})
+}
+
+// holdTestCtx bounds a hold test so that a regression that keeps the watch
+// waiting fails within seconds instead of running to the package timeout.
+func holdTestCtx(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// runQueuedWatch runs the WebAccel watch as a run whose request queued the
+// given sync attempt, zero meaning none.
+func runQueuedWatch(t *testing.T, client APIClient, since int64, isTTY bool) (string, error) {
+	if sc, ok := client.(*scriptClient); ok {
+		sc.t = t
+	}
+	var out bytes.Buffer
+	opts := testOpts(holdTestCtx(t))
+	opts.sinceAttemptID = since
+	opts.isTTY = isTTY
+	err := watchToLive(client, "s1", "webaccel", &out, opts)
+	return out.String(), err
+}
+
+// A re-run after the user corrected their TXT first reads the verdict of a pass
+// that ran before the correction. Until the pass its own request queued has
+// finished, a stop reason in a frame says nothing about the record as it is
+// now, so the run neither stops on it nor prints it. An earlier attempt
+// finishing does not count.
+func TestWatchWebAccelHoldsTerminalUntilQueuedPassFinishes(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{
+		waMismatchFrame(), waMismatchFrame(), waMismatchFrame(), waVerifiedFrame(), waLiveFrame(),
+	}}
+	client.scriptSites(
+		siteAnswer{sync: attemptRunning},
+		siteAnswer{sync: attemptEarlier},
+		siteAnswer{sync: attemptOK},
+	)
+	got, err := runQueuedWatch(t, client, heldAttemptID, false)
+	if err != nil {
+		t.Fatalf("a stop reason read before the queued pass finished must not end the run; got %v\n%s", err, got)
+	}
+	for _, unwanted := range []string{"cannot complete", "webaccel_txt_mismatch", "doesn't match"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("a held frame must print nothing, found %q in:\n%s", unwanted, got)
+		}
+	}
+	if !strings.Contains(got, "✓ live via WebAccel") {
+		t.Errorf("the run must go on to live once its pass has finished:\n%s", got)
+	}
+	if client.getSiteCalls != 3 {
+		t.Errorf("GetSite called %d times, want 3 (running, earlier attempt, finished)", client.getSiteCalls)
+	}
+	if client.statusCalls != 5 {
+		t.Errorf("CDNStatus called %d times, want 5", client.statusCalls)
+	}
+	assertCleanCopy(t, got)
+}
+
+// A held frame is skipped whole: a sibling still waiting in it renders nothing
+// either, and no transient line is taken back for it. The run's output is
+// exactly that of a run that never read the held frames.
+func TestWatchWebAccelHeldFrameWithWaitingSiblingPrintsNothing(t *testing.T) {
+	row := func(domain, state, ownership, reason, enabled, routed string) api.CDNDomainStatus {
+		d := api.CDNDomainStatus{Domain: domain, CdnState: state,
+			WebaccelSubdomain: domain + ".user.webaccel.jp", WebaccelOwnershipStatus: ownership,
+			WebaccelEnabledObservedAt: enabled, WebaccelRoutedObservedAt: routed,
+			DNSRecordsExpected: []api.DNSRecord{{Name: "_webaccel." + domain, Type: "txt",
+				Value: "webaccel=" + domain + ".user.webaccel.jp", Purpose: "ownership"}}}
+		if reason != "" {
+			d.CdnHealth = api.CdnHealth{Verdict: CdnVerdictUnverified, Reason: reason}
+		}
+		return d
+	}
+	frame := func(rows ...api.CDNDomainStatus) *api.CDNStatusResponse {
+		return &api.CDNStatusResponse{CDNMode: "webaccel", Provider: "webaccel", Domains: rows}
+	}
+	waiting := frame(
+		row("a.example.com", CdnStateAwaitingVerification, "absent", "", "", ""),
+		row("b.example.com", CdnStateAwaitingVerification, "absent", "", "", ""))
+	mixed := frame(
+		row("a.example.com", CdnStateAwaitingVerification, "mismatch", "webaccel_txt_mismatch", "", ""),
+		row("b.example.com", CdnStateAwaitingVerification, "absent", "", "", ""))
+	live := frame(
+		row("a.example.com", CdnStateActive, "verified", "", "t", "t"),
+		row("b.example.com", CdnStateActive, "verified", "", "t", "t"))
+
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waiting, mixed, mixed, live}}
+	client.scriptSites(siteAnswer{sync: attemptRunning}, siteAnswer{sync: attemptOK})
+	got, err := runQueuedWatch(t, client, heldAttemptID, true)
+	if err != nil {
+		t.Fatalf("err = %v\n%s", err, got)
+	}
+
+	want, err := runQueuedWatch(t, &scriptClient{frames: []*api.CDNStatusResponse{waiting, live}}, 0, true)
+	if err != nil {
+		t.Fatalf("reference run: err = %v", err)
+	}
+	if got != want {
+		t.Errorf("held frames must print nothing:\n got: %q\nwant: %q", got, want)
+	}
+	if client.getSiteCalls != 2 {
+		t.Errorf("GetSite called %d times, want 2", client.getSiteCalls)
+	}
+}
+
+// Once the queued pass has finished, a mismatch still there is the record as it
+// is now: the run stops with the same report as a run that queued nothing, and
+// the verdict comes from a frame read after the pass finished.
+func TestWatchWebAccelStopsOnTerminalReadAfterQueuedPass(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame(), waMismatchFrame()}}
+	client.scriptSites(siteAnswer{sync: attemptOK})
+	var out bytes.Buffer
+	// An hour between reads: the run must read again at once after the pass
+	// finishes, or it sits out the test deadline.
+	opts := testOpts(holdTestCtx(t))
+	opts.pollSchedule = func(time.Duration) time.Duration { return time.Hour }
+	opts.sinceAttemptID = heldAttemptID
+	client.t = t
+	err := watchToLive(client, "s1", "webaccel", &out, opts)
+	got := out.String()
+	if !errors.Is(err, ErrCdnReported) {
+		t.Fatalf("a mismatch read after the queued pass must stop the run (wrap ErrCdnReported); got %v", err)
+	}
+	if client.getSiteCalls != 1 || client.statusCalls != 2 {
+		t.Errorf("GetSite %d, CDNStatus %d calls; want 1 and 2: the verdict must come from a status read after the pass finished",
+			client.getSiteCalls, client.statusCalls)
+	}
+
+	want, _ := runQueuedWatch(t, &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame()}}, 0, false)
+	if got != want {
+		t.Errorf("the report must be today's:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// A run that queued nothing has no pass to wait for, so a stop reason ends it
+// on the first frame without reading the site.
+func TestWatchWebAccelTerminalWithoutQueuedPassStopsAtOnce(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame()}}
+	_, err := runQueuedWatch(t, client, 0, false)
+	if !errors.Is(err, ErrCdnReported) {
+		t.Fatalf("err = %v, want ErrCdnReported", err)
+	}
+	if client.getSiteCalls != 0 {
+		t.Errorf("GetSite called %d times, want 0", client.getSiteCalls)
+	}
+	if client.statusCalls != 1 {
+		t.Errorf("CDNStatus called %d times, want 1", client.statusCalls)
+	}
+}
+
+// An errored attempt counts as finished, so the run takes its verdict from the
+// next frame rather than wait on a retry: a stop reason still there then ends
+// the run.
+func TestWatchWebAccelErroredQueuedPassCountsAsFinished(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame(), waMismatchFrame()}}
+	client.scriptSites(siteAnswer{sync: attemptErrored})
+	_, err := runQueuedWatch(t, client, heldAttemptID, false)
+	if !errors.Is(err, ErrCdnReported) {
+		t.Fatalf("err = %v, want ErrCdnReported: an errored attempt is finished, so the next mismatch stops the run", err)
+	}
+	if client.getSiteCalls != 1 || client.statusCalls != 2 {
+		t.Errorf("GetSite %d, CDNStatus %d calls; want 1 and 2", client.getSiteCalls, client.statusCalls)
+	}
+}
+
+// After an errored attempt a clean next frame carries on to live without a
+// report for the held one.
+func TestWatchWebAccelErroredQueuedPassThenLive(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame(), waLiveFrame()}}
+	client.scriptSites(siteAnswer{sync: attemptErrored})
+	got, err := runQueuedWatch(t, client, heldAttemptID, false)
+	if err != nil {
+		t.Fatalf("err = %v\n%s", err, got)
+	}
+	if strings.Contains(got, "cannot complete") {
+		t.Errorf("the held frame must not be reported:\n%s", got)
+	}
+	if !strings.Contains(got, "✓ live via WebAccel") {
+		t.Errorf("missing live line:\n%s", got)
+	}
+	if client.getSiteCalls != 1 || client.statusCalls != 2 {
+		t.Errorf("GetSite %d, CDNStatus %d calls; want 1 and 2", client.getSiteCalls, client.statusCalls)
+	}
+}
+
+// A run with no stop reason in any frame reads exactly what it always did and
+// prints exactly the same bytes, whether or not its request queued a pass.
+func TestWatchWebAccelQueuedPassLeavesCleanRunUnchanged(t *testing.T) {
+	const dom = "next.example.com"
+	frames := func() []*api.CDNStatusResponse {
+		return []*api.CDNStatusResponse{
+			waFrameDomain(dom, waLatches{state: CdnStateAwaitingProvisioning}),
+			waFrameDomain(dom, waLatches{state: CdnStateAwaitingVerification, subdomain: waHeldSubdomain,
+				recs: []api.DNSRecord{waOwnRecSub}}),
+			waFrameDomain(dom, waLatches{state: CdnStateAwaitingVerification, subdomain: waHeldSubdomain,
+				ownershipStatus: "verified", enabledAt: "t"}),
+			waFrameDomain(dom, waLatches{state: CdnStateActive, subdomain: waHeldSubdomain,
+				ownershipStatus: "verified", enabledAt: "t", routedAt: "t"}),
+		}
+	}
+	run := func(since int64) (string, *scriptClient) {
+		client := &scriptClient{frames: frames()}
+		var out bytes.Buffer
+		opts := testOpts(holdTestCtx(t))
+		opts.isTTY = true
+		opts.sinceAttemptID = since
+		opts.certCheck = func(context.Context, string, string) error { return nil }
+		if err := watchToLive(client, "s1", "webaccel", &out, opts); err != nil {
+			t.Fatalf("since=%d: err = %v", since, err)
+		}
+		return out.String(), client
+	}
+	want, base := run(0)
+	got, client := run(heldAttemptID)
+	if got != want {
+		t.Errorf("output must not change:\n got: %q\nwant: %q", got, want)
+	}
+	if client.getSiteCalls != 0 {
+		t.Errorf("GetSite called %d times, want 0", client.getSiteCalls)
+	}
+	if client.statusCalls != base.statusCalls {
+		t.Errorf("CDNStatus called %d times, want %d", client.statusCalls, base.statusCalls)
+	}
+}
+
+// A site read that keeps failing spends the same budget as a failing status
+// read. The status read before it succeeds every time, so it must not refill
+// the budget, or the run would retry forever.
+func TestWatchWebAccelSiteReadFailuresSpendFetchBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(holdTestCtx(t))
+	defer cancel()
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame()}, t: t}
+	client.getSiteFn = func(string) (*api.Site, error) {
+		// Past the budget the run should already have returned; stop it rather
+		// than let the test hang.
+		if client.getSiteCalls > cdnStatusFetchBudget {
+			cancel()
+		}
+		return nil, context.DeadlineExceeded
+	}
+	var out bytes.Buffer
+	opts := testOpts(ctx)
+	opts.sinceAttemptID = heldAttemptID
+	err := watchToLive(client, "s1", "webaccel", &out, opts)
+	if err == nil || !strings.Contains(err.Error(), "giving up") {
+		t.Fatalf("err = %v, want the give-up error", err)
+	}
+	if client.getSiteCalls != cdnStatusFetchBudget {
+		t.Errorf("GetSite called %d times, want exactly cdnStatusFetchBudget=%d", client.getSiteCalls, cdnStatusFetchBudget)
+	}
+	got := out.String()
+	if n := strings.Count(got, "(status fetch failed: "); n != cdnStatusFetchBudget {
+		t.Errorf("printed %d failure lines, want %d:\n%s", n, cdnStatusFetchBudget, got)
+	}
+	if strings.Contains(got, "cannot complete") {
+		t.Errorf("a held frame must not be reported:\n%s", got)
+	}
+}
+
+// A failing status read alternating with a held frame whose site read fails
+// still counts as one run of consecutive failures: the counter resets only on
+// an iteration where every read succeeded, so the give-up comes after exactly
+// cdnStatusFetchBudget failures.
+func TestWatchWebAccelAlternatingStatusAndSiteFailuresSpendFetchBudget(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame()}}
+	client.statusErr = func(call int) error {
+		if call%2 == 1 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	client.getSiteFn = func(string) (*api.Site, error) { return nil, context.DeadlineExceeded }
+	got, err := runQueuedWatch(t, client, heldAttemptID, false)
+	if err == nil || !strings.Contains(err.Error(), "giving up") {
+		t.Fatalf("err = %v, want the give-up error", err)
+	}
+	if client.statusCalls != cdnStatusFetchBudget {
+		t.Errorf("CDNStatus called %d times, want %d", client.statusCalls, cdnStatusFetchBudget)
+	}
+	if client.getSiteCalls != cdnStatusFetchBudget/2 {
+		t.Errorf("GetSite called %d times, want %d", client.getSiteCalls, cdnStatusFetchBudget/2)
+	}
+	if n := strings.Count(got, "(status fetch failed: "); n != cdnStatusFetchBudget {
+		t.Errorf("printed %d failure lines, want %d:\n%s", n, cdnStatusFetchBudget, got)
+	}
+}
+
+// A version refusal from the site read is refused on every read, so it ends
+// the run at once, as one from the status read does.
+func TestWatchWebAccelSiteReadUpgradeRefusalReturnsAtOnce(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame()}}
+	client.scriptSites(siteAnswer{err: api.ErrUpgradeRequired})
+	got, err := runQueuedWatch(t, client, heldAttemptID, false)
+	if !errors.Is(err, api.ErrUpgradeRequired) {
+		t.Fatalf("err = %v, want ErrUpgradeRequired", err)
+	}
+	if client.getSiteCalls != 1 {
+		t.Errorf("GetSite called %d times, want 1", client.getSiteCalls)
+	}
+	if got != "" {
+		t.Errorf("nothing may be printed before the upgrade message, got %q", got)
+	}
+}
+
+// The hold is spent once the queued pass is seen finished: a stop reason in any
+// later frame ends the run at once, without reading the site again.
+func TestWatchWebAccelHoldsOnlyUntilQueuedPassFinishes(t *testing.T) {
+	client := &scriptClient{frames: []*api.CDNStatusResponse{
+		waMismatchFrame(), waVerifiedFrame(), waMismatchFrame(),
+	}}
+	client.scriptSites(siteAnswer{sync: attemptOK})
+	_, err := runQueuedWatch(t, client, heldAttemptID, false)
+	if !errors.Is(err, ErrCdnReported) {
+		t.Fatalf("err = %v, want ErrCdnReported", err)
+	}
+	if client.getSiteCalls != 1 {
+		t.Errorf("GetSite called %d times, want 1", client.getSiteCalls)
+	}
+	if client.statusCalls != 3 {
+		t.Errorf("CDNStatus called %d times, want 3", client.statusCalls)
+	}
+}
+
+// The hold never gives up on its own, so an interrupt is the way out of it,
+// with the same detach copy as the rest of the watch.
+func TestWatchWebAccelInterruptDuringHoldDetaches(t *testing.T) {
+	ctx, cancel := context.WithCancel(holdTestCtx(t))
+	defer cancel()
+	client := &scriptClient{frames: []*api.CDNStatusResponse{waMismatchFrame()}}
+	client.getSiteFn = func(id string) (*api.Site, error) {
+		if client.getSiteCalls > 1 {
+			t.Fatalf("the site was read again after the interrupt; the hold must wait on the context between reads")
+		}
+		cancel()
+		return &api.Site{ID: id, Sync: attemptRunning}, nil
+	}
+	var out bytes.Buffer
+	opts := testOpts(ctx)
+	opts.sinceAttemptID = heldAttemptID
+	err := watchToLive(client, "s1", "webaccel", &out, opts)
+	if err != ErrCdnWatchInterrupted {
+		t.Fatalf("err = %v, want ErrCdnWatchInterrupted", err)
+	}
+	if client.getSiteCalls != 1 {
+		t.Errorf("GetSite called %d times, want 1: the interrupt must come from the hold, not the test deadline", client.getSiteCalls)
+	}
+	got := out.String()
+	if !strings.Contains(got, "Stopped watching") || strings.Contains(got, "cannot complete") {
+		t.Errorf("an interrupt during the hold must detach without a report: %q", got)
+	}
 }
 
 // A missing resource is recreated by the reconciler, so the watch must wait it

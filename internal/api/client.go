@@ -547,7 +547,8 @@ type CDNPurgeResponse struct {
 // CDNCleanupResponse is the 202 response from POST /v1/pages/cdn/cleanup: the
 // count of orphaned WebAccel resources the server will delete and how many are
 // terminally blocked on invalid credentials, a pre-arm snapshot the CLI echoes.
-// Completion is tracked by polling CDNStatus's cleanup_orphan_count.
+// Completion is tracked by polling CDNStatus's cleanup_requested_count, or its
+// cleanup_orphan_count from a server that does not send the former.
 type CDNCleanupResponse struct {
 	SiteID        string `json:"site_id"`
 	SyncAttemptID int64  `json:"sync_attempt_id"`
@@ -579,6 +580,15 @@ type CDNStatusResponse struct {
 	// valid.
 	CleanupOrphanCount  int `json:"cleanup_orphan_count,omitempty"`
 	CleanupBlockedCount int `json:"cleanup_blocked_count,omitempty"`
+
+	// The resources a pending `cdn cleanup` still has to delete, and those of
+	// them blocked by credentials that are no longer valid; both zero when no
+	// cleanup is pending. A cleanup covers only the resources that were
+	// orphaned when it was asked for, so these can fall to zero while the pair
+	// above still counts a resource orphaned later. Pointers, because an older
+	// server sends neither and its absence must not read as a finished cleanup.
+	CleanupRequestedCount        *int `json:"cleanup_requested_count,omitempty"`
+	CleanupRequestedBlockedCount *int `json:"cleanup_requested_blocked_count,omitempty"`
 }
 
 // DNSRecord is one entry in dns_records_expected, a record the customer must

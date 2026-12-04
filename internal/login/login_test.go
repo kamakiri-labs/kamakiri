@@ -400,7 +400,7 @@ func TestLoginInviteRequiredAborts(t *testing.T) {
 	}
 
 	output := out.String()
-	if !strings.Contains(output, "Kamakiri Pages is in private beta. To request an invitation, email beta@kamakiri-labs.jp.") {
+	if !strings.Contains(output, "Kamakiri is in private beta. To request an invitation, email beta@kamakiri-labs.jp.") {
 		t.Errorf("output missing EN invite-required copy: %q", output)
 	}
 	// A closed-beta refusal is not a code-was-sent state, so nothing here may
@@ -1786,7 +1786,7 @@ func TestLoginRevokeOthersVerifyRefusalPrintsOnlyItsOwnLine(t *testing.T) {
 		{"auth_rate_limited", &api.ErrorResponse{Code: "auth_rate_limited", Message: "Too many requests."}, "Error: Too many requests. Please wait a moment and try again.\n"},
 		{"invalid_email", &api.ErrorResponse{Code: "invalid_email", Message: "Invalid email."}, "Error: Invalid email address.\n"},
 		{"tos_required", &api.ErrorResponse{Code: "tos_required", Message: "Terms not accepted."}, "Error: You must accept the Terms of Service to continue.\n"},
-		{"invite_required", &api.ErrorResponse{Code: "invite_required", Message: "Invitation required."}, "Kamakiri Pages is in private beta. To request an invitation, email beta@kamakiri-labs.jp.\n"},
+		{"invite_required", &api.ErrorResponse{Code: "invite_required", Message: "Invitation required."}, "Kamakiri is in private beta. To request an invitation, email beta@kamakiri-labs.jp.\n"},
 		{"upgrade required", api.ErrUpgradeRequired, api.ErrUpgradeRequired.Error() + "\n"},
 	}
 	for _, tc := range cases {
