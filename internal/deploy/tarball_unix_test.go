@@ -36,7 +36,8 @@ func mkfifo(t *testing.T, root, name string) string {
 }
 
 // createWithin runs Create on dir on its own goroutine and returns the packed
-// files' contents by name, with its error.
+// files' contents by name, with its error, once Scan has been held to agreeing
+// with it. Scan opens no file, so it runs on the test goroutine.
 // Opening a named pipe for reading blocks until a writer appears, so a walk
 // that reaches the open would hang the whole package; past the deadline the
 // test fails instead. Before failing it opens fifo for writing, without
@@ -46,17 +47,19 @@ func mkfifo(t *testing.T, root, name string) string {
 func createWithin(t *testing.T, dir, fifo string) (map[string]string, error) {
 	t.Helper()
 	type result struct {
-		r   io.ReadCloser
-		err error
+		r     io.ReadCloser
+		stats FileStats
+		err   error
 	}
 	done := make(chan result, 1)
 	go func() {
-		r, _, err := Create(dir, MaxTotalSize)
-		done <- result{r, err}
+		r, stats, err := Create(dir, MaxTotalSize)
+		done <- result{r, stats, err}
 	}()
 
 	select {
 	case res := <-done:
+		assertScanAgrees(t, dir, MaxTotalSize, res.stats, res.err)
 		if res.r == nil {
 			return nil, res.err
 		}

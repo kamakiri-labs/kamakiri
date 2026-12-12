@@ -252,6 +252,50 @@ func TestWaitBlockedCommitsEntriesAndReturnsErrFlushBlocked(t *testing.T) {
 	if !strings.Contains(out, "Cloudflare rejected the request for b.example.com (nope).") {
 		t.Errorf("missing provider_rejected entry:\n%s", out)
 	}
+	if err != ErrFlushBlocked {
+		t.Errorf("err = %#v, want ErrFlushBlocked itself for blockers that name no teardown", err)
+	}
+}
+
+// A blocker naming a teardown returns ErrSiteTornDown, which is still a flush
+// block to errors.Is, after committing the same lines as any blocked verdict.
+// One teardown among other blockers is enough.
+func TestWaitBlockedByATeardownReturnsErrSiteTornDown(t *testing.T) {
+	teardown := api.Blocker{Reason: "site_torn_down"}
+	other := api.Blocker{Provider: "webaccel", Host: "a.example.com", Reason: "credentials_rejected"}
+	for _, tc := range []struct {
+		name     string
+		blockers []api.Blocker
+	}{
+		{"the teardown alone", []api.Blocker{teardown}},
+		{"after another blocker", []api.Blocker{other, teardown}},
+		{"before another blocker", []api.Blocker{teardown, other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			clk := &fakeClock{t: base, step: time.Second}
+			c := &scriptClient{steps: pendingSteps(siteBlocked(tc.blockers...))}
+
+			err := wait(c, "site1", DeployMsgs(), &buf, testOpts(clk.Now, false, context.Background()))
+			if err != ErrSiteTornDown {
+				t.Fatalf("err = %#v, want ErrSiteTornDown", err)
+			}
+			if !errors.Is(err, ErrFlushBlocked) {
+				t.Errorf("errors.Is(ErrSiteTornDown, ErrFlushBlocked) = false, want true")
+			}
+
+			var want []string
+			for _, b := range tc.blockers {
+				want = append(want, FormatBlocker(DeployMsgs().lead, b)...)
+			}
+			if got := buf.String(); got != strings.Join(want, "\n")+"\n" {
+				t.Errorf("committed lines =\n%q\nwant:\n%q", got, strings.Join(want, "\n")+"\n")
+			}
+		})
+	}
+	if errors.Is(ErrFlushBlocked, ErrSiteTornDown) {
+		t.Error("errors.Is(ErrFlushBlocked, ErrSiteTornDown) = true, want a plain block to stay apart from a teardown")
+	}
 }
 
 func TestWaitHardErrorOnMissingOrUnknownState(t *testing.T) {

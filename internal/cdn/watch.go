@@ -19,6 +19,7 @@ import (
 	"github.com/kamakiri-labs/kamakiri/internal/api"
 	"github.com/kamakiri-labs/kamakiri/internal/dns"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
+	"github.com/kamakiri-labs/kamakiri/internal/streamui"
 	"github.com/kamakiri-labs/kamakiri/internal/testhooks"
 )
 
@@ -427,36 +428,18 @@ func watchToLive(client APIClient, siteID, mode string, out io.Writer, opts cdnW
 	// readable in scrollback. sawAwaiting is the exception: it records that a
 	// phase was really observed, which is what makes timing it honest.
 	var (
-		transientLines int
-		dcvShown       bool
-		deliveryShown  bool
-		sawAwaiting    bool
-		validatedDone  bool
+		dcvShown      bool
+		deliveryShown bool
+		sawAwaiting   bool
+		validatedDone bool
 
 		waDone          waMilestonesDone
 		waOwnershipDone bool
 		waDeliveryDone  bool
 	)
 
-	clear := func() {
-		if transientLines > 0 && opts.isTTY {
-			fmt.Fprintf(out, "\033[%dA\033[J", transientLines)
-		}
-		transientLines = 0
-	}
-	commit := func(lines ...string) {
-		clear()
-		for _, l := range lines {
-			fmt.Fprintln(out, l)
-		}
-	}
-	showTransient := func(lines ...string) {
-		clear()
-		for _, l := range lines {
-			fmt.Fprintln(out, l)
-		}
-		transientLines = len(lines)
-	}
+	r := streamui.New(out, opts.isTTY)
+	clear, commit, showTransient := r.Clear, r.Commit, r.Transient
 
 	consecutiveFailures := 0
 	passFinished := false

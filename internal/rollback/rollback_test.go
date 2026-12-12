@@ -3,7 +3,10 @@ package rollback
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +37,33 @@ type mockClient struct {
 	rollbackFn func(siteID, deployID string) (*api.DeployResult, error)
 	getSiteFn  func(id string) (*api.Site, error)
 	getSiteHit bool
+
+	// siteFormsFn left nil answers a listing with no change, which prints no
+	// Forms block, so a test about anything else sees no Forms output.
+	siteFormsFn    func(siteID string, change int64) (*api.FormList, error)
+	listDeploysFn  func(siteID string) ([]api.Deploy, error)
+	siteFormsCalls []siteFormsCall
+}
+
+// siteFormsCall is one SiteForms request a run made.
+type siteFormsCall struct {
+	siteID string
+	change int64
+}
+
+func (m *mockClient) SiteForms(siteID string, change int64) (*api.FormList, error) {
+	m.siteFormsCalls = append(m.siteFormsCalls, siteFormsCall{siteID, change})
+	if m.siteFormsFn == nil {
+		return &api.FormList{}, nil
+	}
+	return m.siteFormsFn(siteID, change)
+}
+
+func (m *mockClient) ListDeploys(siteID string) ([]api.Deploy, error) {
+	if m.listDeploysFn == nil {
+		return nil, errors.New("ListDeploys: no mock configured")
+	}
+	return m.listDeploysFn(siteID)
 }
 
 func (m *mockClient) Rollback(siteID, deployID string) (*api.DeployResult, error) {
@@ -104,7 +134,7 @@ func TestRollbackHappyPath(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := Run(client, "20260401-100000-000", false, &out); err != nil {
+	if err := Run(client, "20260401-100000-000", false, &out, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -144,7 +174,7 @@ func TestRollbackBlockedExitsWithEntry(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if !errors.Is(err, freshness.ErrFlushBlocked) {
 		t.Fatalf("Run() err = %v, want ErrFlushBlocked", err)
 	}
@@ -174,7 +204,7 @@ func TestRollbackNoWait(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := Run(client, "20260401-100000-000", true, &out); err != nil {
+	if err := Run(client, "20260401-100000-000", true, &out, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -202,7 +232,7 @@ func TestRollbackNotLoggedIn(t *testing.T) {
 
 	client := &mockClient{getSiteFn: flunkGetSite(t)}
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -217,7 +247,7 @@ func TestRollbackNoConfig(t *testing.T) {
 
 	client := &mockClient{getSiteFn: flunkGetSite(t)}
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -239,7 +269,7 @@ func TestRollbackDeployNotFound(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "99991231-235959-000", false, &out)
+	err := Run(client, "99991231-235959-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -262,7 +292,7 @@ func TestRollbackRateLimited(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -288,7 +318,7 @@ func TestRollbackPlatformBudgetExhausted(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -313,7 +343,7 @@ func TestRollbackAlreadyLive(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err != nil {
 		t.Fatalf("expected nil error (success), got: %v", err)
 	}
@@ -338,7 +368,7 @@ func TestRollbackSiteNotFound(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -360,11 +390,212 @@ func TestRollbackUnauthorized(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := Run(client, "20260401-100000-000", false, &out)
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
 	if !strings.Contains(err.Error(), "invalid API key") {
 		t.Errorf("expected mapped error, got: %q", err.Error())
+	}
+}
+
+// The deploy a block test rolls back to, and the rollback's sync attempt.
+const (
+	blockDeployID      = "20260228-091500-712"
+	blockSyncAttemptID = 7
+)
+
+// formsWithAChange answers SiteForms with the change of a rollback to
+// blockDeployID that stopped declaring one form and left a declined one.
+func formsWithAChange(string, int64) (*api.FormList, error) {
+	return &api.FormList{
+		Forms: []api.Form{{
+			ID: "f_7Hq2xK9pLm", Label: "toto.com/contact", State: "declined",
+			To: api.FormTo{Address: "info@toto.com", State: "declined"},
+		}},
+		Site: &api.LabeledSite{ID: "site123", Label: "toto.com"},
+		Change: &api.FormsChange{
+			Kind: "rollback", DeployID: blockDeployID,
+			Declared:         []api.DeclaredForm{{ID: "f_7Hq2xK9pLm", Label: "toto.com/contact", To: &api.ChangeDestination{Address: "info@toto.com"}}},
+			NoLongerDeclared: []api.ChangedForm{{ID: "f_3Wd8nB5kQs", Label: "toto.com/newsletter"}},
+		},
+	}, nil
+}
+
+// wantFormsBlock is the block formsWithAChange prints when blockDeployID is
+// live.
+const wantFormsBlock = "Forms:\n" +
+	"  toto.com/contact  info@toto.com  declined\n" +
+	"    info@toto.com declined, so posts are stored but not mailed. Name another address in to= and deploy.\n" +
+	"! toto.com/newsletter is not declared by " + blockDeployID + "; posts to it are refused.\n"
+
+// blockClient rolls back to blockDeployID with its sync attempt, answers the
+// wait's polls with poll, and answers the Forms block's reads with
+// formsWithAChange and a deploy list naming blockDeployID live.
+func blockClient(poll func(string) (*api.Site, error)) *mockClient {
+	return &mockClient{
+		rollbackFn: func(string, string) (*api.DeployResult, error) {
+			return &api.DeployResult{URL: "https://shop.example.com", DeployID: blockDeployID, SyncAttemptID: blockSyncAttemptID}, nil
+		},
+		getSiteFn:   poll,
+		siteFormsFn: formsWithAChange,
+		listDeploysFn: func(string) ([]api.Deploy, error) {
+			return []api.Deploy{{ID: blockDeployID, Status: "live"}}, nil
+		},
+	}
+}
+
+// The block follows the line the wait ended on, on stdout, read with the
+// rollback's own sync attempt, and the run returns the wait's own result.
+func TestRollbackPrintsTheFormsBlockAfterTheWait(t *testing.T) {
+	blocked := blockedSite(api.Blocker{Provider: "webaccel", Host: "shop.example.com", Reason: "credentials_rejected"})
+	for _, tc := range []struct {
+		name    string
+		site    *api.Site
+		wantErr error
+		ending  string
+	}{
+		{"live", freshSite("https://shop.example.com"), nil, "✓ live: https://shop.example.com\n"},
+		{"a blocked flush", blocked, freshness.ErrFlushBlocked,
+			"✗ Rolled back, but the WebAccel cache was not flushed: the stored credentials were rejected.\n" +
+				"  Run kamakiri cdn credentials to update them; once they are accepted the flush retries and completes on its own.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setupCredentials(t)
+			setupProject(t)
+			client := blockClient(func(string) (*api.Site, error) { return tc.site, nil })
+
+			var stdout, stderr bytes.Buffer
+			err := Run(client, blockDeployID, false, &stdout, &stderr)
+			if err != tc.wantErr {
+				t.Errorf("Run() error = %#v, want the wait's own %#v", err, tc.wantErr)
+			}
+			if got, want := stdout.String(), "Rolled back to "+blockDeployID+"\n"+tc.ending+wantFormsBlock; got != want {
+				t.Errorf("stdout =\n%q\nwant:\n%q", got, want)
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing", stderr.String())
+			}
+			if want := []siteFormsCall{{"site123", blockSyncAttemptID}}; !slices.Equal(client.siteFormsCalls, want) {
+				t.Errorf("SiteForms calls = %v, want %v", client.siteFormsCalls, want)
+			}
+		})
+	}
+}
+
+// A forms read that fails puts its line on stderr and nothing on stdout after
+// the wait's own line, and changes nothing about the run's result.
+func TestRollbackPrintsTheCouldNotReadLineOnStderr(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+	client := blockClient(func(string) (*api.Site, error) { return freshSite("https://shop.example.com"), nil })
+	client.siteFormsFn = func(string, int64) (*api.FormList, error) { return nil, errors.New("connection refused") }
+
+	var stdout, stderr bytes.Buffer
+	if err := Run(client, blockDeployID, false, &stdout, &stderr); err != nil {
+		t.Errorf("Run() error = %v, want nil: the rollback went live", err)
+	}
+	if got, want := stdout.String(), "Rolled back to "+blockDeployID+"\n✓ live: https://shop.example.com\n"; got != want {
+		t.Errorf("stdout =\n%q\nwant:\n%q", got, want)
+	}
+	if got, want := stderr.String(), "Could not read this site's forms (connection refused). Run `kamakiri status` to see them.\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+// A wait that ends on a hard error of its own still gets the block, and the
+// run returns that error.
+func TestRollbackPrintsTheFormsBlockAfterAHardError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+	client := blockClient(func(string) (*api.Site, error) { return blockedSite(), nil })
+
+	var stdout, stderr bytes.Buffer
+	err := Run(client, blockDeployID, false, &stdout, &stderr)
+	if want := i18n.T("freshness.err_block_without_detail"); err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want the wait's own %q", err, want)
+	}
+	if got, want := stdout.String(), "Rolled back to "+blockDeployID+"\n"+wantFormsBlock; got != want {
+		t.Errorf("stdout =\n%q\nwant:\n%q", got, want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want nothing", stderr.String())
+	}
+}
+
+// interruptOnFirstPoll answers every poll of the wait with a pending verdict,
+// and on the first sends this process an interrupt, which the wait's own
+// signal handler, installed before its first poll, reads as a Ctrl-C.
+func interruptOnFirstPoll(t *testing.T) func(string) (*api.Site, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("an interrupt cannot be sent to the process itself on Windows")
+	}
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := false
+	return func(string) (*api.Site, error) {
+		if !sent {
+			sent = true
+			if err := self.Signal(os.Interrupt); err != nil {
+				t.Errorf("sending the interrupt: %v", err)
+			}
+		}
+		return &api.Site{Freshness: &api.Freshness{State: "pending", Pending: []api.PendingTarget{{Axis: "edge"}}}}, nil
+	}
+}
+
+// Ctrl-C, a refused CLI version, a teardown, --no-wait and a rollback to the
+// deploy already live each end the run with no Forms block and no forms read,
+// and the run returns what it returns without one.
+func TestRollbackPrintsNoFormsBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		poll     func(t *testing.T) func(string) (*api.Site, error)
+		noWait   bool
+		rollback func(string, string) (*api.DeployResult, error)
+		wantErr  error
+	}{
+		{name: "Ctrl-C", poll: interruptOnFirstPoll, wantErr: freshness.ErrInterrupted},
+		{name: "a refused version", poll: func(*testing.T) func(string) (*api.Site, error) {
+			return func(string) (*api.Site, error) { return nil, api.ErrUpgradeRequired }
+		}, wantErr: api.ErrUpgradeRequired},
+		{name: "a teardown", poll: func(*testing.T) func(string) (*api.Site, error) {
+			return func(string) (*api.Site, error) { return blockedSite(api.Blocker{Reason: "site_torn_down"}), nil }
+		}, wantErr: freshness.ErrSiteTornDown},
+		{name: "--no-wait", poll: flunkGetSite, noWait: true},
+		{name: "already live", poll: flunkGetSite, rollback: func(string, string) (*api.DeployResult, error) {
+			return nil, &api.ErrorResponse{Code: "already_live", Message: "Deploy is already live."}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setupCredentials(t)
+			setupProject(t)
+			client := blockClient(tc.poll(t))
+			if tc.rollback != nil {
+				client.rollbackFn = tc.rollback
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := Run(client, blockDeployID, tc.noWait, &stdout, &stderr)
+			if err != tc.wantErr {
+				t.Errorf("Run() error = %#v, want %#v", err, tc.wantErr)
+			}
+			if strings.Contains(stdout.String(), "Forms:") {
+				t.Errorf("stdout = %q, want no Forms block", stdout.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing", stderr.String())
+			}
+			if len(client.siteFormsCalls) != 0 {
+				t.Errorf("SiteForms calls = %v, want none", client.siteFormsCalls)
+			}
+		})
 	}
 }

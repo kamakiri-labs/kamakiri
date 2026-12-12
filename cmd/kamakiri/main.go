@@ -20,6 +20,8 @@ import (
 	"github.com/kamakiri-labs/kamakiri/internal/deploy"
 	"github.com/kamakiri-labs/kamakiri/internal/deploys"
 	"github.com/kamakiri-labs/kamakiri/internal/domain"
+	"github.com/kamakiri-labs/kamakiri/internal/email"
+	"github.com/kamakiri-labs/kamakiri/internal/forms"
 	"github.com/kamakiri-labs/kamakiri/internal/freshness"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
 	initcmd "github.com/kamakiri-labs/kamakiri/internal/init"
@@ -271,7 +273,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 		deployNoWait := a.parseNoWait(a.args[2:], i18n.T("cmd.usage_deploy"))
 		client := api.NewClient(baseURL)
 		a.setAPIKey(client)
-		a.freshnessExit(deploy.Run(client, path, deployNoWait, a.stdout))
+		a.freshnessExit(deploy.Run(client, path, deployNoWait, a.stdout, a.stderr))
 	case "deploys":
 		client := api.NewClient(baseURL)
 		a.setAPIKey(client)
@@ -288,7 +290,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 		rollbackNoWait := a.parseNoWait(a.args[2:], i18n.T("cmd.usage_rollback"))
 		client := api.NewClient(baseURL)
 		a.setAPIKey(client)
-		a.freshnessExit(rollback.Run(client, deployID, rollbackNoWait, a.stdout))
+		a.freshnessExit(rollback.Run(client, deployID, rollbackNoWait, a.stdout, a.stderr))
 	case "cdn":
 		client := api.NewClient(baseURL)
 		a.setAPIKey(client)
@@ -519,6 +521,41 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 			fmt.Fprintln(a.stderr, i18n.Tf("cmd.err_unknown_key_command", cliflags.Redact(a.args[1])))
 			return 1
 		}
+	case "forms":
+		client := api.NewClient(baseURL)
+		a.setAPIKey(client)
+		if len(a.args) < 2 {
+			a.runFormsList(client, nil)
+			break
+		}
+		switch a.args[1] {
+		case "list":
+			a.runFormsList(client, a.args[2:])
+		case "show":
+			a.runFormsShow(client, a.args[2:])
+		case "submissions":
+			a.runFormsSubmissions(client, a.args[2:])
+		case "test":
+			a.runFormsTest(client, a.args[2:])
+		default:
+			a.formsUnknownVerb(a.args[1])
+		}
+	case "email":
+		client := api.NewClient(baseURL)
+		a.setAPIKey(client)
+		if len(a.args) < 2 {
+			a.runEmailList(client, nil)
+			break
+		}
+		switch a.args[1] {
+		case "list":
+			a.runEmailList(client, a.args[2:])
+		case "register":
+			a.runEmailRegister(client, a.args[2:])
+		default:
+			fmt.Fprintln(a.stderr, i18n.Tf("cmd.err_unknown_email_command", formsEcho(a.args[1])))
+			return 1
+		}
 	default:
 		fmt.Fprintln(a.stderr, i18n.Tf("cmd.err_unknown_command", cliflags.Redact(a.args[0])))
 		return 1
@@ -621,6 +658,189 @@ func (a *app) runKeyRotate(client *api.Client) {
 	}
 }
 
+// formsEcho is an argument as the forms and email arms echo it: a flag's value
+// cut off, as every arm cuts it, and then held to the forms display rule, since
+// the argument may be a form address or an email address pasted from a page or
+// a mail, carrying controls or a line break.
+func formsEcho(arg string) string {
+	return forms.OneLine(cliflags.Redact(arg))
+}
+
+// usageExit prints a command's usage line, then each argument it has no place
+// for, echoed through formsEcho, and ends the command.
+func (a *app) usageExit(usage string, unexpected ...string) {
+	fmt.Fprintln(a.stderr, usage)
+	for _, arg := range unexpected {
+		fmt.Fprintln(a.stderr, i18n.Tf("cmd.err_unexpected_argument", formsEcho(arg)))
+	}
+	a.exit(1)
+}
+
+// runFormsList parses `kamakiri forms [list [<site>]]` and dispatches to the
+// forms package. A site that normalises to nothing names no site, so it is
+// refused with the usage line, as a missing argument is, before anything is
+// sent.
+func (a *app) runFormsList(client *api.Client, args []string) {
+	usage := i18n.T("cmd.usage_forms_list")
+	var site string
+	var siteGiven bool
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") || siteGiven {
+			a.usageExit(usage, arg)
+		}
+		site, siteGiven = arg, true
+	}
+	if siteGiven && forms.NormalizeSite(site) == "" {
+		a.usageExit(usage)
+	}
+	if err := forms.List(client, site, a.stdout); err != nil {
+		fmt.Fprintln(a.stderr, err)
+		a.exit(1)
+	}
+}
+
+// runFormsShow parses `kamakiri forms show <form>`: exactly one form and no
+// flag. A form never starts with a hyphen, so anything that does is an
+// argument the command does not take, even alone.
+func (a *app) runFormsShow(client *api.Client, args []string) {
+	usage := i18n.T("cmd.usage_forms_show")
+	var form string
+	var formGiven bool
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") || formGiven {
+			a.usageExit(usage, arg)
+		}
+		form, formGiven = arg, true
+	}
+	if !formGiven || form == "" {
+		a.usageExit(usage)
+	}
+	if err := forms.Show(client, form, a.stdout); err != nil {
+		fmt.Fprintln(a.stderr, err)
+		a.exit(1)
+	}
+}
+
+// runFormsSubmissions parses `kamakiri forms submissions <form> [--all]
+// [--honeypot]`, the two switches in any position and refused with a value.
+func (a *app) runFormsSubmissions(client *api.Client, args []string) {
+	usage := i18n.T("cmd.usage_forms_submissions")
+	var opts forms.SubmissionsOptions
+	var form string
+	var formGiven bool
+	for _, arg := range args {
+		name, _, hasValue := cliflags.SplitArg(arg)
+		switch {
+		case name == "--all":
+			a.requireNoValueOrExit(name, hasValue)
+			opts.All = true
+		case name == "--honeypot":
+			a.requireNoValueOrExit(name, hasValue)
+			opts.Honeypot = true
+		case strings.HasPrefix(arg, "-") || formGiven:
+			a.usageExit(usage, arg)
+		default:
+			form, formGiven = arg, true
+		}
+	}
+	if !formGiven || form == "" {
+		a.usageExit(usage)
+	}
+	if err := forms.Submissions(client, form, opts, a.stdout); err != nil {
+		fmt.Fprintln(a.stderr, err)
+		a.exit(1)
+	}
+}
+
+// runFormsTest parses `kamakiri forms test <form>`, held to runFormsShow's
+// rule: exactly one form and no flag. It has no --no-wait, the wait being the
+// point of the command, so that is refused like any other flag.
+func (a *app) runFormsTest(client *api.Client, args []string) {
+	usage := i18n.T("cmd.usage_forms_test")
+	var form string
+	var formGiven bool
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") || formGiven {
+			a.usageExit(usage, arg)
+		}
+		form, formGiven = arg, true
+	}
+	if !formGiven || form == "" {
+		a.usageExit(usage)
+	}
+	err := forms.Test(client, form, a.stdout)
+	code, echo := formsTestExitCode(err)
+	if echo {
+		fmt.Fprintln(a.stderr, err)
+	}
+	a.exit(code)
+}
+
+// formsUnknownVerb refuses a word that is not a forms command. A word holding a
+// dot is likely a site or a form address typed without a verb, so a second line
+// names what comes before its first slash as a site to list, unless the word is
+// a flag or nothing comes before the slash.
+func (a *app) formsUnknownVerb(verb string) {
+	fmt.Fprintln(a.stderr, i18n.Tf("cmd.err_unknown_forms_command", formsEcho(verb)))
+	site, _, _ := strings.Cut(verb, "/")
+	if strings.Contains(verb, ".") && !strings.HasPrefix(verb, "-") && site != "" {
+		fmt.Fprintln(a.stderr, i18n.Tf("cmd.hint_forms_list_site", formsEcho(site)))
+	}
+	a.exit(1)
+}
+
+// runEmailList parses `kamakiri email [list]`, which takes no argument: the
+// first one given is refused with the usage line, before anything is sent.
+func (a *app) runEmailList(client *api.Client, args []string) {
+	if len(args) > 0 {
+		a.usageExit(i18n.T("cmd.usage_email_list"), args[0])
+	}
+	if err := email.List(client, a.stdout, time.Now()); err != nil {
+		fmt.Fprintln(a.stderr, err)
+		a.exit(1)
+	}
+}
+
+// runEmailRegister parses `kamakiri email register <address> [--no-wait]`.
+// The switch is read in any position and refused with a value. Any other
+// argument starting with `--` is refused, so a mistyped `--name=value` is
+// echoed cut to its name. An argument starting with a single `-` is the
+// address when it holds `@`, since an address may start with `-` and no flag
+// of the command holds `@`; without one it is refused. The address is handed
+// over as given: the email package judges it before anything is sent.
+func (a *app) runEmailRegister(client *api.Client, args []string) {
+	usage := i18n.T("cmd.usage_email_register")
+	var address string
+	var addressGiven, noWait bool
+	for _, arg := range args {
+		name, _, hasValue := cliflags.SplitArg(arg)
+		switch {
+		case name == "--no-wait":
+			a.requireNoValueOrExit(name, hasValue)
+			noWait = true
+		case strings.HasPrefix(arg, "--"):
+			a.usageExit(usage, arg)
+		case strings.HasPrefix(arg, "-") && !strings.Contains(arg, "@"):
+			a.usageExit(usage, arg)
+		case arg == "" && !addressGiven:
+			a.usageExit(usage)
+		case addressGiven:
+			a.usageExit(usage, arg)
+		default:
+			address, addressGiven = arg, true
+		}
+	}
+	if address == "" {
+		a.usageExit(usage)
+	}
+	err := email.Register(client, address, noWait, a.stdout)
+	code, echo := emailExitCode(err)
+	if echo {
+		fmt.Fprintln(a.stderr, err)
+	}
+	a.exit(code)
+}
+
 func (a *app) runDomainAdd(client *api.Client) {
 	if len(a.args) < 3 {
 		fmt.Fprintln(a.stderr, i18n.T("cmd.usage_domain_add"))
@@ -697,6 +917,48 @@ func syncWaitExitCode(err error) (code int, echoStderr bool) {
 		return 0, false
 	case errors.Is(err, syncwait.ErrInterrupted):
 		return 130, false
+	default:
+		return 1, true
+	}
+}
+
+// formsTestExitCode maps the result of `forms test` to a process exit code
+// and whether to echo err to stderr:
+//
+//	nil                     → 0   the mail was handed to the mail service
+//	syncwait.ErrInterrupted → 130 Ctrl-C; the stop line is already on stdout
+//	forms.ErrReported       → 1   the ✗ line is already on stdout
+//	other                   → 1   a refusal before the post, or a wait whose
+//	                              reads kept failing; echoed
+func formsTestExitCode(err error) (code int, echoStderr bool) {
+	switch {
+	case err == nil:
+		return 0, false
+	case errors.Is(err, syncwait.ErrInterrupted):
+		return 130, false
+	case errors.Is(err, forms.ErrReported):
+		return 1, false
+	default:
+		return 1, true
+	}
+}
+
+// emailExitCode maps the result of `email register` to a process exit code
+// and whether to echo err to stderr:
+//
+//	nil                       → 0   registered, confirmed, or the login address
+//	email.ErrWatchInterrupted → 130 Ctrl-C; the stop line is already on stdout
+//	email.ErrReported         → 1   the ✗ line is already on stdout
+//	other                     → 1   a refusal, or a wait whose reads kept
+//	                                failing; echoed
+func emailExitCode(err error) (code int, echoStderr bool) {
+	switch {
+	case err == nil:
+		return 0, false
+	case errors.Is(err, email.ErrWatchInterrupted):
+		return 130, false
+	case errors.Is(err, email.ErrReported):
+		return 1, false
 	default:
 		return 1, true
 	}
@@ -1075,6 +1337,8 @@ func (a *app) printUsage() {
 	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_cdn"))
 	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_domain"))
 	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_subdomain"))
+	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_forms"))
+	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_email"))
 	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_version"))
 	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_language"))
 	fmt.Fprintln(a.stderr, i18n.T("cmd.usage_command_upgrade"))

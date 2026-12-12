@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -1299,6 +1300,30 @@ func TestMapErrorRollbackRateLimited(t *testing.T) {
 	}
 }
 
+func TestMapErrorEmailRateLimited(t *testing.T) {
+	const serverMsg = "You're registering addresses very frequently. Wait a moment and try again."
+	got := MapError(&ErrorResponse{Code: "email_rate_limited", Message: serverMsg}).Error()
+	want := "you're registering addresses very frequently. Wait a moment and try again"
+	if got != want {
+		t.Errorf("MapError(email_rate_limited) = %q, want the address copy %q", got, want)
+	}
+	// A distinct code again, so a flood of address registrations inherits none
+	// of the other limiters' copy, and they inherit none of its.
+	for _, code := range []string{"rate_limited", "deploy_rate_limited", "register_rate_limited", "rollback_rate_limited", "key_create_rate_limited"} {
+		if other := MapError(&ErrorResponse{Code: code, Message: "raw"}).Error(); other == got {
+			t.Errorf("MapError(%s) = %q, the same line as email_rate_limited", code, other)
+		}
+	}
+}
+
+func TestMapErrorEmailRateLimitedInJapanese(t *testing.T) {
+	renderIn(t, "ja")
+	got := MapError(&ErrorResponse{Code: "email_rate_limited", Message: "raw"}).Error()
+	if want := "短時間にアドレス登録が繰り返されています。少し時間をおいてからもう一度お試しください"; got != want {
+		t.Errorf("MapError(email_rate_limited) = %q, want %q", got, want)
+	}
+}
+
 // renderIn switches the catalog to lang for one test and puts English back. It
 // must not be called from a parallel test: the catalog is an unsynchronized map,
 // and the parallel tests of this package run only once the serial ones are done.
@@ -1625,7 +1650,7 @@ func TestDeployKeyRefusalsAreReadOffTheWire(t *testing.T) {
 // the other limiters' copy, and they inherit none of its.
 func TestMapErrorKeyCreateRateLimitedIsDistinct(t *testing.T) {
 	keyCreate := MapError(&ErrorResponse{Code: "key_create_rate_limited", Message: "raw"}).Error()
-	for _, code := range []string{"rate_limited", "deploy_rate_limited", "register_rate_limited", "rollback_rate_limited"} {
+	for _, code := range []string{"rate_limited", "deploy_rate_limited", "register_rate_limited", "rollback_rate_limited", "email_rate_limited"} {
 		if other := MapError(&ErrorResponse{Code: code, Message: "raw"}).Error(); other == keyCreate {
 			t.Errorf("MapError(%s) = %q, the same line as key_create_rate_limited", code, other)
 		}
@@ -3724,5 +3749,744 @@ func TestARequestDoesNotMutateTheClientsHTTPClient(t *testing.T) {
 	if client.HTTPClient != original || original.CheckRedirect != nil {
 		t.Errorf("the client's HTTPClient was changed: same=%v CheckRedirect set=%v",
 			client.HTTPClient == original, original.CheckRedirect != nil)
+	}
+}
+
+// formsServer answers every request with status and answer, and records the
+// method and the path with its query as they arrived, so a test can hold what
+// was asked for down to the order of the query.
+func formsServer(t *testing.T, status int, answer string) (string, func() string) {
+	t.Helper()
+	var got string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Method + " " + r.URL.RequestURI()
+		w.WriteHeader(status)
+		io.WriteString(w, answer)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, func() string {
+		server.Close()
+		return got
+	}
+}
+
+// formJSON is a form as the server renders it, carrying every field the CLI
+// decodes, a declined destination and a refusal count.
+const formJSON = `{"id":"f_7Hq2xK9pLm","name":"contact","label":"toto.com/contact",` +
+	`"site":{"id":"site-a","label":"toto.com"},"path":"/_kamakiri/forms/contact","declared":true,` +
+	`"state":"declined","to":{"login_address":false,"address":"info@toto.com","state":"declined"},` +
+	`"success_path":"/thanks/","hosts":["toto.com","www.toto.com"],` +
+	`"stored":{"total":3,"honeypot":5,"by_mail_state":{"mailed":1,"waiting":2,"retrying":0,"failed":0,"held":0},"waiting_for_notice":1},` +
+	`"mailed_today":4,"refused":{"total":6,"by_reason":{"foreign_origin":4,"rate_limited_site":2}}}`
+
+// loginFormJSON is a form no longer declared that mails the login address and
+// has no success page: the login address carries no address key, and the
+// success path is null.
+const loginFormJSON = `{"id":"f_2Rt6yU8iOp","name":"signup","label":"blog.example.jp/signup",` +
+	`"site":{"id":"site-b","label":"blog.example.jp"},"path":"/_kamakiri/forms/signup","declared":false,` +
+	`"state":"not_declared","to":{"login_address":true,"state":"login_address"},"success_path":null,"hosts":[],` +
+	`"stored":{"total":0,"honeypot":0,"by_mail_state":{"mailed":0,"waiting":0,"retrying":0,"failed":0,"held":0},"waiting_for_notice":0},` +
+	`"mailed_today":0,"refused":{"total":0,"by_reason":{}}}`
+
+func wantForm() Form {
+	success := "/thanks/"
+	return Form{
+		ID:          "f_7Hq2xK9pLm",
+		Name:        "contact",
+		Label:       "toto.com/contact",
+		Site:        LabeledSite{ID: "site-a", Label: "toto.com"},
+		Path:        "/_kamakiri/forms/contact",
+		Declared:    true,
+		State:       "declined",
+		To:          FormTo{Address: "info@toto.com", State: "declined"},
+		SuccessPath: &success,
+		Hosts:       []string{"toto.com", "www.toto.com"},
+		Stored: FormStored{
+			Total:            3,
+			Honeypot:         5,
+			ByMailState:      MailStateCounts{Mailed: 1, Waiting: 2},
+			WaitingForNotice: 1,
+		},
+		MailedToday: 4,
+		Refused:     FormRefused{Total: 6, ByReason: map[string]int{"foreign_origin": 4, "rate_limited_site": 2}},
+	}
+}
+
+func wantLoginForm() Form {
+	return Form{
+		ID:       "f_2Rt6yU8iOp",
+		Name:     "signup",
+		Label:    "blog.example.jp/signup",
+		Site:     LabeledSite{ID: "site-b", Label: "blog.example.jp"},
+		Path:     "/_kamakiri/forms/signup",
+		Declared: false,
+		State:    "not_declared",
+		To:       FormTo{LoginAddress: true, State: "login_address"},
+		Hosts:    []string{},
+		Refused:  FormRefused{ByReason: map[string]int{}},
+	}
+}
+
+func TestListFormsDecodesTheAccountsForms(t *testing.T) {
+	base, got := formsServer(t, 200, `{"forms":[`+loginFormJSON+`,`+formJSON+`]}`)
+
+	list, err := NewClient(base).ListForms("")
+	if err != nil {
+		t.Fatalf("ListForms() error = %v", err)
+	}
+	if route := got(); route != "GET /v1/forms" {
+		t.Errorf("request = %q, want %q", route, "GET /v1/forms")
+	}
+	if want := (FormList{Forms: []Form{wantLoginForm(), wantForm()}}); !reflect.DeepEqual(*list, want) {
+		t.Errorf("ListForms() = %+v, want %+v", *list, want)
+	}
+}
+
+// The site is sent as a query value, escaped, and the answer's site decodes.
+func TestListFormsForASiteSendsItAsAQueryValue(t *testing.T) {
+	base, got := formsServer(t, 200, `{"forms":[`+formJSON+`],"site":{"id":"site-a","label":"toto.com"}}`)
+
+	list, err := NewClient(base).ListForms("toto.com&x=1 é")
+	if err != nil {
+		t.Fatalf("ListForms() error = %v", err)
+	}
+	if route, want := got(), "GET /v1/forms?site=toto.com%26x%3D1+%C3%A9"; route != want {
+		t.Errorf("request = %q, want %q", route, want)
+	}
+	want := FormList{Forms: []Form{wantForm()}, Site: &LabeledSite{ID: "site-a", Label: "toto.com"}}
+	if !reflect.DeepEqual(*list, want) {
+		t.Errorf("ListForms() = %+v, want %+v", *list, want)
+	}
+}
+
+// A site that names nothing comes back as the coded refusal with the
+// server's reference, which the forms commands word themselves.
+func TestListFormsSiteNotFoundCarriesTheReference(t *testing.T) {
+	base, _ := formsServer(t, 404, `{"code":"site_not_found","message":"No site of this account matches toto.kamakiri-pages.jp.","reference":"toto.kamakiri-pages.jp"}`)
+
+	_, err := NewClient(base).ListForms("toto")
+	var apiErr *ErrorResponse
+	if !errors.As(err, &apiErr) || apiErr.Code != "site_not_found" || apiErr.Reference != "toto.kamakiri-pages.jp" {
+		t.Fatalf("ListForms() error = %#v, want site_not_found with its reference", err)
+	}
+}
+
+// siteFormsFixture is the answer the server is held to for a site's forms read
+// with a change: every list filled and both destination shapes on both sides
+// of a destination change.
+func siteFormsFixture(t *testing.T) []byte {
+	t.Helper()
+	body, err := os.ReadFile("testdata/site_forms.json")
+	if err != nil {
+		t.Fatalf("reading the wire fixture: %v", err)
+	}
+	return body
+}
+
+// SiteForms sends the site and, when it is not zero, the change, and nothing
+// else.
+func TestSiteFormsSendsTheSiteAndTheChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change int64
+		want   url.Values
+	}{
+		{"with a change", 9007199254740993, url.Values{"site": {"k3m9x2p7q4r8s1t6"}, "change": {"9007199254740993"}}},
+		{"with the first change", 1, url.Values{"site": {"k3m9x2p7q4r8s1t6"}, "change": {"1"}}},
+		{"without one", 0, url.Values{"site": {"k3m9x2p7q4r8s1t6"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var method, path string
+			var query url.Values
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				method, path, query = r.Method, r.URL.Path, r.URL.Query()
+				w.Write(siteFormsFixture(t))
+			}))
+			t.Cleanup(server.Close)
+
+			list, err := NewClient(server.URL).SiteForms("k3m9x2p7q4r8s1t6", tc.change)
+			if err != nil {
+				t.Fatalf("SiteForms() error = %v", err)
+			}
+			if method != "GET" || path != "/v1/forms" {
+				t.Errorf("request = %s %s, want GET /v1/forms", method, path)
+			}
+			if !reflect.DeepEqual(query, tc.want) {
+				t.Errorf("query = %v, want %v", query, tc.want)
+			}
+			if list.Change == nil || list.Change.DeployID != "20261125-101502-217" {
+				t.Errorf("SiteForms() change = %+v, want the fixture's", list.Change)
+			}
+		})
+	}
+}
+
+// The wire fixture decodes with no field left over, and the decoded value,
+// encoded again, has the fixture's shape: a field the Go types lack, rename or
+// drop, or one they write where the wire leaves it out, fails here.
+func TestSiteFormsTypesHoldTheWireShape(t *testing.T) {
+	body := siteFormsFixture(t)
+
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	var list FormList
+	if err := decoder.Decode(&list); err != nil {
+		t.Fatalf("decoding the fixture into FormList: %v", err)
+	}
+
+	encoded, err := json.Marshal(list)
+	if err != nil {
+		t.Fatalf("encoding FormList: %v", err)
+	}
+	var want, got any
+	if err := json.Unmarshal(body, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	if w, g := wireShape("", want), wireShape("", got); w != g {
+		t.Errorf("FormList encodes to the shape\n%s\nwant the fixture's\n%s", g, w)
+	}
+}
+
+// wireShape is the shape of a decoded JSON value: an object's keys with the
+// shape of each value, a list's set of element shapes, an object of integers
+// for a by_reason count whatever its keys, and otherwise the JSON type.
+func wireShape(key string, value any) string {
+	switch v := value.(type) {
+	case map[string]any:
+		if key == "by_reason" {
+			var shapes []string
+			for _, count := range v {
+				shapes = append(shapes, wireShape("", count))
+			}
+			slices.Sort(shapes)
+			return "object_of(" + strings.Join(slices.Compact(shapes), "|") + ")"
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		fields := make([]string, len(keys))
+		for i, k := range keys {
+			fields[i] = strconv.Quote(k) + ":" + wireShape(k, v[k])
+		}
+		return "{" + strings.Join(fields, ",") + "}"
+	case []any:
+		var shapes []string
+		for _, element := range v {
+			shapes = append(shapes, wireShape("", element))
+		}
+		slices.Sort(shapes)
+		return "[" + strings.Join(slices.Compact(shapes), "|") + "]"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case float64:
+		return "number"
+	case nil:
+		return "null"
+	}
+	return fmt.Sprintf("unknown(%T)", value)
+}
+
+func TestGetFormEscapesTheIDAndDecodesTheForm(t *testing.T) {
+	base, got := formsServer(t, 200, `{"form":`+formJSON+`}`)
+
+	form, err := NewClient(base).GetForm("f_7Hq2xK9pLm")
+	if err != nil {
+		t.Fatalf("GetForm() error = %v", err)
+	}
+	if route := got(); route != "GET /v1/forms/f_7Hq2xK9pLm" {
+		t.Errorf("request = %q", route)
+	}
+	if want := wantForm(); !reflect.DeepEqual(*form, want) {
+		t.Errorf("GetForm() = %+v, want %+v", *form, want)
+	}
+
+	base, got = formsServer(t, 200, `{"form":`+formJSON+`}`)
+	if _, err := NewClient(base).GetForm("a/b?c"); err != nil {
+		t.Fatalf("GetForm() error = %v", err)
+	}
+	if route, want := got(), "GET /v1/forms/a%2Fb%3Fc"; route != want {
+		t.Errorf("request = %q, want %q", route, want)
+	}
+}
+
+// A 200 that names no form is an error rather than a form with every row
+// empty.
+func TestGetFormAnswerNamingNoFormIsAnError(t *testing.T) {
+	for _, body := range []string{`{}`, `{"form":null}`, `{"form":{}}`} {
+		t.Run(body, func(t *testing.T) {
+			base, _ := formsServer(t, 200, body)
+			form, err := NewClient(base).GetForm("f_7Hq2xK9pLm")
+			if err == nil || err.Error() != "parse response: the response names no form" {
+				t.Errorf("GetForm() = %+v, %v; want the error naming no form", form, err)
+			}
+		})
+	}
+}
+
+func TestListSubmissionsSendsItsQueryAndDecodesThePage(t *testing.T) {
+	page := `{"submissions":[{"id":"s_4Kd9wE2rTy","received_at":"2026-11-25T05:02:11Z","host":"www.toto.com",` +
+		`"origin":"www.toto.com","flags":[],"mail_state":"waiting","waiting_for":"destination","mailed_to":null,` +
+		`"fields":[{"name":"email","value":"hanako@example.jp"},{"name":"message","value":"a\nb"}]},` +
+		`{"id":"s_9Xc2vB7nMq","received_at":"2026-11-24T00:12:00Z","host":"toto.com","origin":null,` +
+		`"flags":["no_origin","test"],"mail_state":"mailed","waiting_for":null,` +
+		`"mailed_to":{"login_address":true,"address":null},"fields":[]}],"next":"c_abc"}`
+	origin := "www.toto.com"
+	destination := "destination"
+	next := "c_abc"
+	want := SubmissionPage{
+		Submissions: []Submission{
+			{
+				ID: "s_4Kd9wE2rTy", ReceivedAt: "2026-11-25T05:02:11Z", Host: "www.toto.com", Origin: &origin,
+				Flags: []string{}, MailState: "waiting", WaitingFor: &destination,
+				Fields: []SubmissionField{{Name: "email", Value: "hanako@example.jp"}, {Name: "message", Value: "a\nb"}},
+			},
+			{
+				ID: "s_9Xc2vB7nMq", ReceivedAt: "2026-11-24T00:12:00Z", Host: "toto.com",
+				Flags: []string{"no_origin", "test"}, MailState: "mailed",
+				MailedTo: &MailedTo{LoginAddress: true}, Fields: []SubmissionField{},
+			},
+		},
+		Next: &next,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		before   string
+		limit    int
+		honeypot bool
+		route    string
+	}{
+		{"first page", "", 20, false, "GET /v1/forms/f_7Hq2xK9pLm/submissions?limit=20"},
+		{"a later page with honeypot hits", "c_x/y", 100, true, "GET /v1/forms/f_7Hq2xK9pLm/submissions?before=c_x%2Fy&honeypot=true&limit=100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, got := formsServer(t, 200, page)
+			result, err := NewClient(base).ListSubmissions("f_7Hq2xK9pLm", tc.before, tc.limit, tc.honeypot)
+			if err != nil {
+				t.Fatalf("ListSubmissions() error = %v", err)
+			}
+			if route := got(); route != tc.route {
+				t.Errorf("request = %q, want %q", route, tc.route)
+			}
+			if !reflect.DeepEqual(*result, want) {
+				t.Errorf("ListSubmissions() = %+v, want %+v", *result, want)
+			}
+		})
+	}
+}
+
+// The last page's null cursor decodes as nil.
+func TestListSubmissionsLastPageHasNoNext(t *testing.T) {
+	base, _ := formsServer(t, 200, `{"submissions":[],"next":null}`)
+	result, err := NewClient(base).ListSubmissions("f_7Hq2xK9pLm", "", 20, false)
+	if err != nil {
+		t.Fatalf("ListSubmissions() error = %v", err)
+	}
+	if result.Next != nil || len(result.Submissions) != 0 {
+		t.Errorf("ListSubmissions() = %+v, want an empty page with no next", *result)
+	}
+}
+
+// formTestServer answers every request with status, the given headers and
+// body, and records the request's method, URI, body and content type.
+func formTestServer(t *testing.T, status int, header http.Header, answer string) (string, func() (route, body, contentType string)) {
+	t.Helper()
+	var route, body, contentType string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		route = r.Method + " " + r.URL.RequestURI()
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+		contentType = r.Header.Get("Content-Type")
+		for name, values := range header {
+			w.Header()[name] = values
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, answer)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, func() (string, string, string) {
+		server.Close()
+		return route, body, contentType
+	}
+}
+
+const startedTestJSON = `{"test":{"id":"t_8Hd3kQ9wZx","url":"https://toto.com/_kamakiri/forms/contact",` +
+	`"token":"t_8Hd3kQ9wZx.SECRETSECRETSECRETSECRETSECRETSECRETSECRET1","expires_at":"2026-12-10T05:12:00Z"}}`
+
+// The start posts no body to the form's tests, its ID escaped, and decodes
+// the started test, the token included.
+func TestStartFormTestPostsNoBodyAndDecodesTheTest(t *testing.T) {
+	base, got := formTestServer(t, 201, nil, startedTestJSON)
+	started, err := NewClient(base).StartFormTest("f_7Hq2xK9pLm")
+	if err != nil {
+		t.Fatalf("StartFormTest() error = %v", err)
+	}
+	route, body, contentType := got()
+	if route != "POST /v1/forms/f_7Hq2xK9pLm/tests" || body != "" || contentType != "" {
+		t.Errorf("request = %q with body %q and Content-Type %q, want POST /v1/forms/f_7Hq2xK9pLm/tests with neither", route, body, contentType)
+	}
+	want := StartedFormTest{
+		ID:        "t_8Hd3kQ9wZx",
+		URL:       "https://toto.com/_kamakiri/forms/contact",
+		Token:     "t_8Hd3kQ9wZx.SECRETSECRETSECRETSECRETSECRETSECRETSECRET1",
+		ExpiresAt: "2026-12-10T05:12:00Z",
+	}
+	if *started != want {
+		t.Errorf("StartFormTest() = %+v, want %+v", *started, want)
+	}
+
+	base, got = formTestServer(t, 201, nil, startedTestJSON)
+	if _, err := NewClient(base).StartFormTest("a/b?c"); err != nil {
+		t.Fatalf("StartFormTest() error = %v", err)
+	}
+	if route, _, _ := got(); route != "POST /v1/forms/a%2Fb%3Fc/tests" {
+		t.Errorf("request = %q, want the ID escaped", route)
+	}
+}
+
+// A 201 that names no test, or one a test post could not be made from, is an
+// error rather than a test with empty fields.
+func TestStartFormTestAnswerNamingNoTestIsAnError(t *testing.T) {
+	for _, body := range []string{
+		`{}`,
+		`{"test":null}`,
+		`{"test":{}}`,
+		`{"test":{"id":"t_8Hd3kQ9wZx","url":"https://toto.com/_kamakiri/forms/contact","token":""}}`,
+		`{"test":{"id":"t_8Hd3kQ9wZx","url":"","token":"t_8Hd3kQ9wZx.x"}}`,
+		`{"test":{"id":"","url":"https://toto.com/_kamakiri/forms/contact","token":"t_8Hd3kQ9wZx.x"}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			base, _ := formTestServer(t, 201, nil, body)
+			started, err := NewClient(base).StartFormTest("f_7Hq2xK9pLm")
+			if err == nil || err.Error() != "parse response: the response names no test" {
+				t.Errorf("StartFormTest() = %+v, %v; want the error naming no test", started, err)
+			}
+		})
+	}
+}
+
+// The rate limit's wait is read from the Retry-After header when it is a whole
+// number of seconds, and only then.
+func TestStartFormTestReadsRetryAfterFromTheHeader(t *testing.T) {
+	const refusal = `{"code":"form_test_rate_limited","message":"Too many form tests."}`
+	for _, tc := range []struct {
+		name   string
+		header string
+		body   string
+		want   int
+	}{
+		{name: "whole seconds", header: "1200", body: refusal, want: 1200},
+		{name: "one second", header: "1", body: refusal, want: 1},
+		{name: "no header", header: "", body: refusal, want: 0},
+		{name: "an HTTP date", header: "Wed, 21 Oct 2026 07:28:00 GMT", body: refusal, want: 0},
+		{name: "a sign", header: "+60", body: refusal, want: 0},
+		{name: "a negative", header: "-60", body: refusal, want: 0},
+		{name: "a fraction", header: "1.5", body: refusal, want: 0},
+		{name: "a unit", header: "60s", body: refusal, want: 0},
+		{name: "an overflow", header: "99999999999999999999999", body: refusal, want: 0},
+		{
+			name:   "the body's own wait wins",
+			header: "1200",
+			body:   `{"code":"form_test_rate_limited","message":"Too many form tests.","retry_after":30}`,
+			want:   30,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{}
+			if tc.header != "" {
+				header.Set("Retry-After", tc.header)
+			}
+			base, _ := formTestServer(t, 429, header, tc.body)
+			_, err := NewClient(base).StartFormTest("f_7Hq2xK9pLm")
+			var apiErr *ErrorResponse
+			if !errors.As(err, &apiErr) || apiErr.Code != "form_test_rate_limited" {
+				t.Fatalf("StartFormTest() error = %#v, want the form_test_rate_limited refusal", err)
+			}
+			if apiErr.RetryAfter != tc.want {
+				t.Errorf("RetryAfter = %d, want %d", apiErr.RetryAfter, tc.want)
+			}
+		})
+	}
+}
+
+// Another route's 429 keeps ignoring the header, and so does another refusal
+// of the start.
+func TestRetryAfterHeaderIsReadOnTheTestStartOnly(t *testing.T) {
+	header := http.Header{"Retry-After": {"1200"}}
+
+	base, _ := formTestServer(t, 429, header, `{"code":"form_test_rate_limited","message":"Too many form tests."}`)
+	_, err := NewClient(base).GetFormTest("f_7Hq2xK9pLm", "t_8Hd3kQ9wZx")
+	var apiErr *ErrorResponse
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != 0 {
+		t.Errorf("GetFormTest() error = %#v, want a refusal with RetryAfter 0", err)
+	}
+
+	base, _ = formTestServer(t, 429, header, `{"code":"key_create_rate_limited","message":"Slow down."}`)
+	_, err = NewClient(base).CreateKey("ci", nil)
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != 0 {
+		t.Errorf("CreateKey() error = %#v, want a refusal with RetryAfter 0", err)
+	}
+
+	base, _ = formTestServer(t, 409, header, `{"code":"form_not_mailing","message":"Not mailing.","state":"declined"}`)
+	_, err = NewClient(base).StartFormTest("f_7Hq2xK9pLm")
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != 0 || apiErr.State != "declined" {
+		t.Errorf("StartFormTest() error = %#v, want form_not_mailing with its state and RetryAfter 0", err)
+	}
+}
+
+func TestGetFormTestEscapesBothIDsAndDecodesTheTest(t *testing.T) {
+	const answer = `{"test":{"id":"t_8Hd3kQ9wZx","state":"stored","refusal":null,"submission":` +
+		`{"id":"s_9Xc2vB7nMq","received_at":"2026-12-10T05:02:11Z","host":"toto.com","origin":"toto.com",` +
+		`"flags":["test"],"mail_state":"mailed","waiting_for":null,` +
+		`"mailed_to":{"login_address":false,"address":"info@toto.com"},` +
+		`"fields":[{"name":"message","value":"This is a test submission sent by kamakiri forms test."}]}}}`
+	base, got := formTestServer(t, 200, nil, answer)
+	test, err := NewClient(base).GetFormTest("f_7Hq2xK9pLm", "t_8Hd3kQ9wZx")
+	if err != nil {
+		t.Fatalf("GetFormTest() error = %v", err)
+	}
+	if route, _, _ := got(); route != "GET /v1/forms/f_7Hq2xK9pLm/tests/t_8Hd3kQ9wZx" {
+		t.Errorf("request = %q", route)
+	}
+	origin, address := "toto.com", "info@toto.com"
+	want := FormTest{
+		ID:    "t_8Hd3kQ9wZx",
+		State: "stored",
+		Submission: &Submission{
+			ID: "s_9Xc2vB7nMq", ReceivedAt: "2026-12-10T05:02:11Z", Host: "toto.com", Origin: &origin,
+			Flags: []string{"test"}, MailState: "mailed", MailedTo: &MailedTo{Address: &address},
+			Fields: []SubmissionField{{Name: "message", Value: "This is a test submission sent by kamakiri forms test."}},
+		},
+	}
+	if !reflect.DeepEqual(*test, want) {
+		t.Errorf("GetFormTest() = %+v, want %+v", *test, want)
+	}
+
+	base, got = formTestServer(t, 200, nil, `{"test":{"id":"t_1","state":"refused","refusal":"foreign_origin","submission":null}}`)
+	test, err = NewClient(base).GetFormTest("a/b", "c?d")
+	if err != nil {
+		t.Fatalf("GetFormTest() error = %v", err)
+	}
+	if route, _, _ := got(); route != "GET /v1/forms/a%2Fb/tests/c%3Fd" {
+		t.Errorf("request = %q, want both IDs escaped", route)
+	}
+	if test.Refusal == nil || *test.Refusal != "foreign_origin" || test.Submission != nil {
+		t.Errorf("GetFormTest() = %+v, want the refusal and no submission", *test)
+	}
+}
+
+func TestGetFormTestAnswerNamingNoTestIsAnError(t *testing.T) {
+	for _, body := range []string{`{}`, `{"test":null}`, `{"test":{}}`, `{"test":{"id":"t_1","state":""}}`, `{"test":{"id":"","state":"stored"}}`} {
+		t.Run(body, func(t *testing.T) {
+			base, _ := formTestServer(t, 200, nil, body)
+			test, err := NewClient(base).GetFormTest("f_7Hq2xK9pLm", "t_1")
+			if err == nil || err.Error() != "parse response: the response names no test" {
+				t.Errorf("GetFormTest() = %+v, %v; want the error naming no test", test, err)
+			}
+		})
+	}
+}
+
+// emailJSON is a registered address as the server renders it, waiting with its
+// links still working, and loginEmailJSON the login address, whose rendering
+// carries neither registered_at nor confirmation.
+const (
+	emailJSON = `{"address":"info@toto.com","login_address":false,"state":"waiting",` +
+		`"registered_at":"2026-11-25T01:15:09Z","confirmation":{"last_sent_at":"2026-11-25T01:15:10Z",` +
+		`"link_expires_at":"2026-12-02T01:15:09Z","pending":null},` +
+		`"forms":[{"id":"f_7Hq2xK9pLm","label":"toto.com/contact"}]}`
+	loginEmailJSON = `{"address":"you@example.com","login_address":true,"state":"login_address",` +
+		`"forms":[{"id":"f_2Rt6yU8iOp","label":"blog.example.jp/signup"}]}`
+)
+
+func TestListEmailsSendsNoQueryAndDecodesTheList(t *testing.T) {
+	base, got := formsServer(t, 200, `{"emails":[`+loginEmailJSON+`,`+emailJSON+`]}`)
+
+	emails, err := NewClient(base).ListEmails("")
+	if err != nil {
+		t.Fatalf("ListEmails() error = %v", err)
+	}
+	if route := got(); route != "GET /v1/emails" {
+		t.Errorf("request = %q, want %q", route, "GET /v1/emails")
+	}
+	registered, lastSent, expires := "2026-11-25T01:15:09Z", "2026-11-25T01:15:10Z", "2026-12-02T01:15:09Z"
+	want := []Email{
+		{
+			Address:      "you@example.com",
+			LoginAddress: true,
+			State:        "login_address",
+			Forms:        []EmailForm{{ID: "f_2Rt6yU8iOp", Label: "blog.example.jp/signup"}},
+		},
+		{
+			Address:      "info@toto.com",
+			State:        "waiting",
+			RegisteredAt: &registered,
+			Confirmation: &EmailConfirmation{LastSentAt: &lastSent, LinkExpiresAt: &expires},
+			Forms:        []EmailForm{{ID: "f_7Hq2xK9pLm", Label: "toto.com/contact"}},
+		},
+	}
+	if !reflect.DeepEqual(emails, want) {
+		t.Errorf("ListEmails() = %+v, want %+v", emails, want)
+	}
+}
+
+// The address is sent as a query value built by url.Values, so a `+` and an
+// `&` in it reach the server as part of the value, not as a space and a
+// second parameter.
+func TestListEmailsSendsTheAddressAsAQueryValue(t *testing.T) {
+	const address = "a+b&c@x.org"
+	var query url.Values
+	var path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, query = r.URL.Path, r.URL.Query()
+		io.WriteString(w, `{"emails":[]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	emails, err := NewClient(server.URL).ListEmails(address)
+	if err != nil {
+		t.Fatalf("ListEmails() error = %v", err)
+	}
+	server.Close()
+	if path != "/v1/emails" {
+		t.Errorf("path = %q, want /v1/emails", path)
+	}
+	if want := (url.Values{"address": {address}}); !reflect.DeepEqual(query, want) {
+		t.Errorf("query = %q, want %q", query, want)
+	}
+	if len(emails) != 0 {
+		t.Errorf("ListEmails() = %+v, want none", emails)
+	}
+}
+
+// A confirmation sent as null decodes to nil, as an absent one does, and an
+// answer with no emails key is an empty list rather than an error.
+func TestListEmailsDecodesWhatTheAnswerLeavesOut(t *testing.T) {
+	base, _ := formsServer(t, 200, `{"emails":[{"address":"old@toto.com","login_address":false,"state":"declined",`+
+		`"registered_at":null,"confirmation":null,"forms":[]}]}`)
+	emails, err := NewClient(base).ListEmails("")
+	if err != nil {
+		t.Fatalf("ListEmails() error = %v", err)
+	}
+	want := []Email{{Address: "old@toto.com", State: "declined", Forms: []EmailForm{}}}
+	if !reflect.DeepEqual(emails, want) {
+		t.Errorf("ListEmails() = %+v, want %+v", emails, want)
+	}
+
+	base, _ = formsServer(t, 200, `{}`)
+	emails, err = NewClient(base).ListEmails("")
+	if err != nil || len(emails) != 0 {
+		t.Errorf("ListEmails() = %+v, %v; want an empty list and no error", emails, err)
+	}
+}
+
+func TestRegisterEmailDecodesAPendingConfirmationMail(t *testing.T) {
+	for _, pending := range []string{"sending", "after_notice"} {
+		t.Run(pending, func(t *testing.T) {
+			base, _ := formTestServer(t, 200, nil,
+				`{"email":{"address":"info@toto.com","login_address":false,"state":"waiting",`+
+					`"registered_at":"2026-11-25T01:15:09Z","confirmation":{"last_sent_at":"2026-11-25T01:15:10Z",`+
+					`"link_expires_at":"2026-12-02T01:15:09Z","pending":"`+pending+`"},"forms":[]},`+
+					`"registered":false,"confirmation":"none"}`)
+
+			reg, err := NewClient(base).RegisterEmail("info@toto.com")
+			if err != nil {
+				t.Fatalf("RegisterEmail() error = %v", err)
+			}
+			lastSent, expires := "2026-11-25T01:15:10Z", "2026-12-02T01:15:09Z"
+			want := EmailConfirmation{LastSentAt: &lastSent, LinkExpiresAt: &expires, Pending: &pending}
+			if reg.Email.Confirmation == nil || !reflect.DeepEqual(*reg.Email.Confirmation, want) {
+				t.Errorf("Email.Confirmation = %+v, want %+v", reg.Email.Confirmation, want)
+			}
+		})
+	}
+}
+
+// The registration posts the address as given, in a JSON body, so a `+` and an
+// `&` in it reach the server intact, and decodes the address's rendering and
+// what the request did.
+func TestRegisterEmailPostsTheAddressAndDecodesTheAnswer(t *testing.T) {
+	const address = "a+b&c@x.org"
+	base, got := formTestServer(t, 200, nil,
+		`{"email":`+emailJSON+`,"registered":true,"confirmation":"sending"}`)
+
+	reg, err := NewClient(base).RegisterEmail(address)
+	if err != nil {
+		t.Fatalf("RegisterEmail() error = %v", err)
+	}
+	route, body, contentType := got()
+	if route != "POST /v1/emails" {
+		t.Errorf("request = %q, want %q", route, "POST /v1/emails")
+	}
+	if contentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", contentType)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(body), &sent); err != nil {
+		t.Fatalf("body %q is not JSON: %v", body, err)
+	}
+	if want := map[string]any{"address": address}; !reflect.DeepEqual(sent, want) {
+		t.Errorf("body = %v, want %v", sent, want)
+	}
+
+	registered, lastSent, expires := "2026-11-25T01:15:09Z", "2026-11-25T01:15:10Z", "2026-12-02T01:15:09Z"
+	want := EmailRegistration{
+		Email: Email{
+			Address:      "info@toto.com",
+			State:        "waiting",
+			RegisteredAt: &registered,
+			Confirmation: &EmailConfirmation{LastSentAt: &lastSent, LinkExpiresAt: &expires},
+			Forms:        []EmailForm{{ID: "f_7Hq2xK9pLm", Label: "toto.com/contact"}},
+		},
+		Registered:   true,
+		Confirmation: "sending",
+	}
+	if !reflect.DeepEqual(*reg, want) {
+		t.Errorf("RegisterEmail() = %+v, want %+v", *reg, want)
+	}
+}
+
+// The login address answers with its own rendering, which carries no
+// confirmation, and registers nothing.
+func TestRegisterEmailDecodesTheLoginAddressAnswer(t *testing.T) {
+	base, _ := formTestServer(t, 200, nil,
+		`{"email":`+loginEmailJSON+`,"registered":false,"confirmation":"none"}`)
+
+	reg, err := NewClient(base).RegisterEmail("you@example.com")
+	if err != nil {
+		t.Fatalf("RegisterEmail() error = %v", err)
+	}
+	want := EmailRegistration{
+		Email: Email{
+			Address:      "you@example.com",
+			LoginAddress: true,
+			State:        "login_address",
+			Forms:        []EmailForm{{ID: "f_2Rt6yU8iOp", Label: "blog.example.jp/signup"}},
+		},
+		Confirmation: "none",
+	}
+	if !reflect.DeepEqual(*reg, want) {
+		t.Errorf("RegisterEmail() = %+v, want %+v", *reg, want)
+	}
+}
+
+func TestRegisterEmailRefusalIsAnErrorResponse(t *testing.T) {
+	base, _ := formTestServer(t, 409, nil,
+		`{"code":"email_declined","message":"info@toto.com declined mail from Kamakiri forms."}`)
+
+	reg, err := NewClient(base).RegisterEmail("info@toto.com")
+	var apiErr *ErrorResponse
+	if !errors.As(err, &apiErr) || apiErr.Code != "email_declined" {
+		t.Fatalf("RegisterEmail() = %+v, %v; want an ErrorResponse with code email_declined", reg, err)
+	}
+	if reg != nil {
+		t.Errorf("RegisterEmail() = %+v alongside the refusal, want nil", reg)
 	}
 }

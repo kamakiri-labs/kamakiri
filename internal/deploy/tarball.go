@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
@@ -29,10 +28,14 @@ var errFileChanged = errors.New("file changed while packing")
 // window.
 var beforeOpen = func(resolved string) {}
 
-// FileStats counts the files packed and their total size, uncompressed.
+// FileStats counts the files packed and their total size, uncompressed. Paths
+// holds each packed file's path relative to the deploy directory, in the order
+// the files are packed, written with forward slashes as the archive names
+// them.
 type FileStats struct {
 	FileCount int
 	TotalSize int64
+	Paths     []string
 }
 
 // MaxTotalSize is the size limit a directory deploy is checked against,
@@ -125,20 +128,12 @@ func (t *tempTarball) Close() error {
 //     limit packs. The stats returned with either hold what was packed before
 //     it.
 func Create(dir string, maxTotalSize int64) (io.ReadCloser, FileStats, error) {
-	absDir, err := filepath.Abs(dir)
+	absDir, root, err := openDeployRoot(dir)
 	if err != nil {
-		return nil, FileStats{}, fmt.Errorf("%s: %w", i18n.T("deploy.err_resolve_directory"), err)
-	}
-	absDir, err = filepath.EvalSymlinks(absDir)
-	if err != nil {
-		return nil, FileStats{}, fmt.Errorf("%s: %w", i18n.T("deploy.err_resolve_directory"), err)
+		return nil, FileStats{}, err
 	}
 	// The root serves only the walk's file opens. The archive outlives it,
 	// through the upload, so it closes here rather than with the archive.
-	root, err := os.OpenRoot(absDir)
-	if err != nil {
-		return nil, FileStats{}, fmt.Errorf("%s: %w", i18n.T("deploy.err_resolve_directory"), err)
-	}
 	defer root.Close()
 
 	tmpFile, err := os.CreateTemp("", "kamakiri-deploy-*.tar.gz")
@@ -179,10 +174,51 @@ func Create(dir string, maxTotalSize int64) (io.ReadCloser, FileStats, error) {
 	return archive, w.stats, nil
 }
 
-// walker is the state one Create call shares across its recursive walk. root
-// is opened on absDir, and every file is read through it. linkedDirs counts
-// the directories entered below a followed directory link, for maxLinkedDirs,
-// and lives here rather than in the package so that each call counts its own.
+// Scan walks dir as Create would pack it and returns the stats Create would
+// return, paths included, without packing anything. It applies Create's rules
+// and caps and returns its errors, with the stats of what would have been
+// packed before a refused file. The exception is the refusals only reading a
+// file can raise, such as a file it cannot open or one replaced before it is
+// read, which a scan never meets since it opens no file. It does open the
+// deploy root, so a root that cannot be opened is refused as Create refuses
+// it, and it creates no temporary file.
+func Scan(dir string, maxTotalSize int64) (FileStats, error) {
+	absDir, root, err := openDeployRoot(dir)
+	if err != nil {
+		return FileStats{}, err
+	}
+	root.Close()
+	w := &walker{absDir: absDir, maxTotalSize: maxTotalSize}
+	err = w.walk(absDir, "", map[string]bool{absDir: true}, "")
+	return w.stats, err
+}
+
+// openDeployRoot resolves dir to an absolute path with every symlink resolved,
+// the form the walk compares link targets against, and opens a root on it.
+// Create and Scan both go through it, so a directory that resolves but cannot
+// be opened is refused with the same error by either.
+func openDeployRoot(dir string) (string, *os.Root, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s: %w", i18n.T("deploy.err_resolve_directory"), err)
+	}
+	absDir, err = filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s: %w", i18n.T("deploy.err_resolve_directory"), err)
+	}
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return "", nil, fmt.Errorf("%s: %w", i18n.T("deploy.err_resolve_directory"), err)
+	}
+	return absDir, root, nil
+}
+
+// walker is the state one Create or Scan call shares across its recursive
+// walk. A nil tw is a scan: every rule and cap applies, and nothing is opened
+// or written. When packing, root is opened on absDir and every file is read
+// through it. linkedDirs counts the directories entered below a followed
+// directory link, for maxLinkedDirs, and lives here rather than in the package
+// so that each call counts its own.
 type walker struct {
 	tw           *tar.Writer
 	absDir       string
@@ -322,7 +358,7 @@ func (w *walker) enter(resolved, prefix string, onPath map[string]bool, link str
 	if link != "" {
 		w.linkedDirs++
 		if w.linkedDirs > maxLinkedDirs {
-			return errors.New(i18n.Tf("deploy.err_symlink_fanout", link, groupThousands(maxLinkedDirs)))
+			return errors.New(i18n.Tf("deploy.err_symlink_fanout", link, i18n.GroupThousands(maxLinkedDirs)))
 		}
 	}
 
@@ -332,10 +368,32 @@ func (w *walker) enter(resolved, prefix string, onPath map[string]bool, link str
 }
 
 // pack writes the file at resolved, which info describes, as a regular entry
-// at rel. Both caps are checked first, so a file the limits refuse is never
-// opened, and the stats count only what was written. The header carries the
-// size checked and tar.Writer refuses a longer copy, so a file that grows in
-// the meantime cannot add more than was checked.
+// at rel, and counts it in the stats; a scan only counts it. Both caps are
+// checked first, so a file the limits refuse is never opened and never
+// counted, and a scan stops at the same file a pack would.
+func (w *walker) pack(resolved, rel string, info os.FileInfo) error {
+	if w.stats.FileCount+1 > MaxFileCount {
+		return ErrTooManyFiles
+	}
+	if w.stats.TotalSize+info.Size() > w.maxTotalSize {
+		return ErrTooLarge
+	}
+
+	if w.tw != nil {
+		if err := w.write(resolved, rel, info); err != nil {
+			return err
+		}
+	}
+
+	w.stats.FileCount++
+	w.stats.TotalSize += info.Size()
+	w.stats.Paths = append(w.stats.Paths, filepath.ToSlash(rel))
+	return nil
+}
+
+// write opens the file at resolved and copies it into the archive under rel.
+// The header carries the size checked and tar.Writer refuses a longer copy, so
+// a file that grows in the meantime cannot add more than was checked.
 //
 // The walk's checks resolve the file by name, so a component swapped for a
 // link between those checks and the open could otherwise send the read
@@ -355,14 +413,7 @@ func (w *walker) enter(resolved, prefix string, onPath map[string]bool, link str
 // directory inside it on the way to the file, grants search but not read. The
 // walk itself lists every directory outside dot-directories, and the root
 // .well-known, which needs read permission anyway.
-func (w *walker) pack(resolved, rel string, info os.FileInfo) error {
-	if w.stats.FileCount+1 > MaxFileCount {
-		return ErrTooManyFiles
-	}
-	if w.stats.TotalSize+info.Size() > w.maxTotalSize {
-		return ErrTooLarge
-	}
-
+func (w *walker) write(resolved, rel string, info os.FileInfo) error {
 	beforeOpen(resolved)
 	f, err := w.open(resolved, info)
 	if err != nil {
@@ -382,9 +433,6 @@ func (w *walker) pack(resolved, rel string, info os.FileInfo) error {
 	if _, err := io.Copy(w.tw, f); err != nil {
 		return fmt.Errorf("%s: %w", i18n.Tf("deploy.err_write_file", rel), err)
 	}
-
-	w.stats.FileCount++
-	w.stats.TotalSize += info.Size()
 	return nil
 }
 
@@ -409,14 +457,4 @@ func (w *walker) open(resolved string, info os.FileInfo) (*os.File, error) {
 		return nil, errFileChanged
 	}
 	return f, nil
-}
-
-// groupThousands writes n with a comma between each group of three digits, the
-// form the catalog copy uses for a limit. It is for non-negative counts.
-func groupThousands(n int) string {
-	s := strconv.Itoa(n)
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	return s
 }

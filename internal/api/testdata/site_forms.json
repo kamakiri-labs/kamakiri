@@ -1,0 +1,79 @@
+{
+  "forms": [
+    {
+      "id": "f_7Hq2xK9pLm",
+      "name": "contact",
+      "label": "toto.com/contact",
+      "site": { "id": "k3m9x2p7q4r8s1t6", "label": "toto.com" },
+      "path": "/_kamakiri/forms/contact",
+      "declared": true,
+      "state": "waiting",
+      "to": { "login_address": false, "address": "info@toto.com", "state": "waiting" },
+      "success_path": "/thanks/",
+      "hosts": ["toto.com", "toto.kamakiri-pages.jp", "www.toto.com"],
+      "stored": {
+        "total": 3,
+        "honeypot": 5,
+        "by_mail_state": { "mailed": 1, "waiting": 3, "retrying": 1, "failed": 1, "held": 1 },
+        "waiting_for_notice": 2
+      },
+      "mailed_today": 1,
+      "refused": { "total": 6, "by_reason": { "foreign_origin": 4, "rate_limited_site": 2 } }
+    },
+    {
+      "id": "f_3Wd8nB5kQs",
+      "name": "newsletter",
+      "label": "toto.com/newsletter",
+      "site": { "id": "k3m9x2p7q4r8s1t6", "label": "toto.com" },
+      "path": "/_kamakiri/forms/newsletter",
+      "declared": true,
+      "state": "ready",
+      "to": { "login_address": true, "state": "login_address" },
+      "success_path": "/subscribed/",
+      "hosts": ["toto.com", "toto.kamakiri-pages.jp", "www.toto.com"],
+      "stored": {
+        "total": 2,
+        "honeypot": 1,
+        "by_mail_state": { "mailed": 2, "waiting": 1, "retrying": 1, "failed": 1, "held": 1 },
+        "waiting_for_notice": 1
+      },
+      "mailed_today": 2,
+      "refused": { "total": 1, "by_reason": { "malformed": 1 } }
+    }
+  ],
+  "site": { "id": "k3m9x2p7q4r8s1t6", "label": "toto.com" },
+  "unknown_names": { "total": 5, "by_reason": { "not_declared": 4, "body_too_large": 1 } },
+  "change": {
+    "kind": "deploy",
+    "deploy_id": "20261125-101502-217",
+    "applied_at": "2026-11-25T01:15:09Z",
+    "declared": [
+      {
+        "id": "f_7Hq2xK9pLm",
+        "label": "toto.com/contact",
+        "to": { "login_address": false, "address": "info@toto.com" }
+      },
+      {
+        "id": "f_3Wd8nB5kQs",
+        "label": "toto.com/newsletter",
+        "to": { "login_address": true }
+      }
+    ],
+    "added": [{ "id": "f_7Hq2xK9pLm", "label": "toto.com/contact" }],
+    "no_longer_declared": [{ "id": "f_9Pm4wQ2zRt", "label": "toto.com/old-contact" }],
+    "destination_changed": [
+      {
+        "form": { "id": "f_3Wd8nB5kQs", "label": "toto.com/newsletter" },
+        "from": { "login_address": false, "address": "info@old.example" },
+        "to": { "login_address": true }
+      },
+      {
+        "form": { "id": "f_7Hq2xK9pLm", "label": "toto.com/contact" },
+        "from": { "login_address": true },
+        "to": { "login_address": false, "address": "info@toto.com" }
+      }
+    ],
+    "confirmations": [{ "address": "info@toto.com", "status": "sent" }],
+    "notice": "sent"
+  }
+}

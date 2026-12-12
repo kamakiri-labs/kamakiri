@@ -39,6 +39,13 @@ var ErrInterrupted = errors.New("freshness wait interrupted by signal")
 // stdout, so a command must not echo this error on top of it.
 var ErrFlushBlocked = errors.New("flush blocked")
 
+// ErrSiteTornDown is returned in place of ErrFlushBlocked when a blocker of
+// the blocked verdict says the site was torn down. errors.Is matches it to
+// ErrFlushBlocked, so a command exits and suppresses the echo as for any
+// other block, and a caller that acts after the wait can tell a site that no
+// longer exists apart from one whose flush is stuck.
+var ErrSiteTornDown = fmt.Errorf("site torn down: %w", ErrFlushBlocked)
+
 // errFreshnessMissing is the hard error for a server that returned no verdict.
 // An absent state cannot be read as pending, which would hang every wait in the
 // field, nor as fresh, which would claim live over an unknown reality.
@@ -260,11 +267,15 @@ func wait(c client, siteID string, m msgs, out io.Writer, opts waitOpts) error {
 					return errors.New(i18n.T("freshness.err_block_without_detail"))
 				}
 				var lines []string
+				blocked := ErrFlushBlocked
 				for _, b := range f.Blockers {
 					lines = append(lines, FormatBlocker(m.lead, b)...)
+					if b.Reason == reasonSiteTornDown {
+						blocked = ErrSiteTornDown
+					}
 				}
 				r.Commit(lines...)
-				return ErrFlushBlocked
+				return blocked
 
 			case freshnessStatePending:
 				pendingObserved = true

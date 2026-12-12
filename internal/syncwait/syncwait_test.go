@@ -881,3 +881,88 @@ func TestDefaultSchedule(t *testing.T) {
 		t.Fatalf("the first band returned one fixed value, so it carries no jitter")
 	}
 }
+
+// A row whose text changes while the wait runs reads the text afresh for each
+// token: on a terminal the changed text is rewritten in place at the next
+// poll, and the step's own write is what the next token shows.
+func TestLateLineRowReadsItsTextPerTokenOnATerminal(t *testing.T) {
+	var buf bytes.Buffer
+	opts := testOpts(&buf, at(20*time.Second, 21*time.Second, 22*time.Second).Now, true)
+	frame := "⧗ first frame"
+	opts.TickTextFunc = func() string { return frame }
+	s := &stepper{answers: append(keepPolling(3), answer{done: true})}
+	s.onCall = func(n int) {
+		if n == 2 {
+			frame = "⧗ second frame"
+		}
+	}
+
+	if err := Poll(context.Background(), opts, s.step); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	assertOutput(t, buf.String(),
+		rewrite("⧗ first frame (under a minute)")+
+			rewrite("⧗ second frame (under a minute)")+
+			rewrite("⧗ second frame (under a minute)")+
+			rewrite(""))
+}
+
+// Off a terminal each token line carries the text current when it is drawn.
+func TestLateLineRowReadsItsTextPerTokenWithoutATerminal(t *testing.T) {
+	var buf bytes.Buffer
+	opts := testOpts(&buf, at(time.Minute, 90*time.Second, 2*time.Minute).Now, false)
+	frame := "⧗ first frame"
+	opts.TickTextFunc = func() string { return frame }
+	s := &stepper{answers: append(keepPolling(3), answer{done: true})}
+	s.onCall = func(n int) {
+		if n == 3 {
+			frame = "⧗ third frame"
+		}
+	}
+
+	if err := Poll(context.Background(), opts, s.step); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	assertOutput(t, buf.String(), "⧗ first frame (1m)\n⧗ third frame (2m)\n")
+}
+
+// The text func makes a row on its own, with no TickText, and is what the
+// row shows when both are set.
+func TestLateLineRowTextFuncOutranksTickText(t *testing.T) {
+	for _, tickText := range []string{"", "⧗ the fixed text"} {
+		var buf bytes.Buffer
+		opts := testOpts(&buf, at(time.Minute).Now, false)
+		opts.TickText = tickText
+		opts.TickTextFunc = func() string { return "⧗ from the func" }
+		s := &stepper{answers: append(keepPolling(1), answer{done: true})}
+
+		if err := Poll(context.Background(), opts, s.step); err != nil {
+			t.Fatalf("TickText %q: err = %v, want nil", tickText, err)
+		}
+		assertOutput(t, buf.String(), "⧗ from the func (1m)\n")
+	}
+}
+
+// A func left nil leaves the late-line row to TickText, and a func set
+// beside a prefix leaves the open-line row alone.
+func TestTickTextFuncLeftNilOrBesideAPrefixChangesNothing(t *testing.T) {
+	var buf bytes.Buffer
+	opts := testOpts(&buf, at(59*time.Second, time.Minute, 2*time.Minute).Now, false)
+	opts.TickText = tickText
+	opts.TickTextFunc = nil
+	s := &stepper{answers: append(keepPolling(3), answer{done: true})}
+	if err := Poll(context.Background(), opts, s.step); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	assertOutput(t, buf.String(), tickText+" (1m)\n"+tickText+" (2m)\n")
+
+	buf.Reset()
+	opts = testOpts(&buf, at(20*time.Second).Now, true)
+	opts.Prefix = prefix
+	opts.TickTextFunc = func() string { return "⧗ never shown" }
+	s = &stepper{answers: append(keepPolling(1), answer{done: true})}
+	if err := Poll(context.Background(), opts, s.step); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	assertOutput(t, buf.String(), prefix+rewrite("Creating site... (under a minute)")+rewrite(prefix))
+}

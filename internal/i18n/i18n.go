@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -60,6 +61,17 @@ func T(key string) string {
 // Tf formats the message for key with args.
 func Tf(key string, args ...any) string {
 	return fmt.Sprintf(T(key), args...)
+}
+
+// GroupThousands writes n with a comma between each group of three digits, the
+// form the catalog copy uses for a count or a limit in both languages. It is
+// for non-negative counts.
+func GroupThousands(n int) string {
+	s := strconv.Itoa(n)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
 }
 
 // detectLang reads the language out of the environment locale under POSIX

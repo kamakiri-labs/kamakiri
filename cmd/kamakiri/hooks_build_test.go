@@ -8,20 +8,21 @@ import (
 	"testing"
 )
 
-// testHookNames mirrors cdn.EnvSkipCertCheck (internal/cdn/watch.go) and
-// freshness.EnvFreshnessPollMS (internal/freshness/freshness.go). If either
-// constant's value changes, the tagged build stops containing the old name
-// and the test fails until this list follows it.
+// testHookNames mirrors cdn.EnvSkipCertCheck (internal/cdn/watch.go),
+// freshness.EnvFreshnessPollMS (internal/freshness/freshness.go) and
+// forms.EnvTestEdge (internal/forms/formtest.go). If any of those constants'
+// values changes, the tagged build stops containing the old name and the test
+// fails until this list follows it.
 var testHookNames = []string{
 	"KAMAKIRI_CDN_SKIP_CERT_CHECK",
 	"KAMAKIRI_FRESHNESS_POLL_MS",
+	"KAMAKIRI_FORMS_TEST_EDGE",
 }
 
 // TestTestHookNamesStayOutOfUntaggedBuild builds the CLI as a user gets it
-// and checks that neither test-hook variable name survives into the binary,
-// so no code path in a build without the testhooks tag still uses them. The
-// tagged build must contain both names, which proves the check can see them
-// at all.
+// and checks that no test-hook variable name survives into the binary, so no
+// code path in a build without the testhooks tag still uses them. The tagged
+// build must contain every name, which proves the check can see them at all.
 //
 // The names live in exported constants in untagged files, so they are not
 // compiled out by the tag. They drop out of the untagged binary only because

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
+	"github.com/kamakiri-labs/kamakiri/internal/reservedpath"
 )
 
 // The caps match the server's, and stay under Netlify's ~2000 and Cloudflare's
@@ -236,6 +237,12 @@ func validateRule(from, to string, status int) error {
 	if err := validateEncodedCRLF(to, "to"); err != nil {
 		return err
 	}
+	if err := validateNotReserved(from); err != nil {
+		return err
+	}
+	if err := validateNotReserved(targetPath(to)); err != nil {
+		return err
+	}
 	if err := validateWildcard(from, "from"); err != nil {
 		return err
 	}
@@ -285,6 +292,23 @@ func validateEncodedCRLF(path, field string) error {
 		return errors.New(i18n.Tf("redirects.err_encoded_crlf", field))
 	}
 	return nil
+}
+
+func validateNotReserved(path string) error {
+	if reservedpath.Names(path) {
+		return errors.New(i18n.T("redirects.err_reserved_path"))
+	}
+	return nil
+}
+
+// targetPath is the target up to its first ? or #: a query or a fragment names
+// no path, so /_kamakiri?a=1 sends the visitor to the reserved path while
+// /thanks?next=/_kamakiri/sent does not.
+func targetPath(to string) string {
+	if i := strings.IndexAny(to, "?#"); i != -1 {
+		return to[:i]
+	}
+	return to
 }
 
 func validateWildcard(path, field string) error {

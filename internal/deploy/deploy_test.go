@@ -8,13 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/kamakiri-labs/kamakiri/internal/api"
 	"github.com/kamakiri-labs/kamakiri/internal/core"
+	"github.com/kamakiri-labs/kamakiri/internal/formsfile"
 	"github.com/kamakiri-labs/kamakiri/internal/freshness"
+	"github.com/kamakiri-labs/kamakiri/internal/headers"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
+	"github.com/kamakiri-labs/kamakiri/internal/redirects"
 )
 
 // The catalog is pinned to English so the assertions below hold whatever locale
@@ -45,14 +50,43 @@ type mockClient struct {
 	// older server returns, so the size check falls back to MaxTotalSize.
 	preReadFn func(id string) (*api.Site, error)
 
-	deployed bool
-	preReads []string
-	polls    int
+	// siteFormsFn left nil answers a listing with no change, which prints no
+	// Forms block, so a test about anything else sees no Forms output.
+	siteFormsFn   func(siteID string, change int64) (*api.FormList, error)
+	listDeploysFn func(siteID string) ([]api.Deploy, error)
+
+	deployed       bool
+	preReads       []string
+	polls          int
+	siteFormsCalls []siteFormsCall
+	listDeploys    int
+}
+
+// siteFormsCall is one SiteForms request a run made.
+type siteFormsCall struct {
+	siteID string
+	change int64
 }
 
 func (m *mockClient) Deploy(config []byte, tarball io.Reader) (*api.DeployResult, error) {
 	m.deployed = true
 	return m.deployFn(config, tarball)
+}
+
+func (m *mockClient) SiteForms(siteID string, change int64) (*api.FormList, error) {
+	m.siteFormsCalls = append(m.siteFormsCalls, siteFormsCall{siteID, change})
+	if m.siteFormsFn == nil {
+		return &api.FormList{}, nil
+	}
+	return m.siteFormsFn(siteID, change)
+}
+
+func (m *mockClient) ListDeploys(siteID string) ([]api.Deploy, error) {
+	m.listDeploys++
+	if m.listDeploysFn == nil {
+		return nil, errors.New("ListDeploys: no mock configured")
+	}
+	return m.listDeploysFn(siteID)
 }
 
 func (m *mockClient) GetSite(id string) (*api.Site, error) {
@@ -174,7 +208,7 @@ func TestDeployHappyPath(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, dir, false, &stdout); err != nil {
+	if err := Run(client, dir, false, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -229,7 +263,7 @@ func TestDeployBlockedExitsWithEntry(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
+	err := Run(client, dir, false, &stdout, io.Discard)
 	if !errors.Is(err, freshness.ErrFlushBlocked) {
 		t.Fatalf("Run() err = %v, want ErrFlushBlocked", err)
 	}
@@ -268,7 +302,7 @@ func TestDeployNoWait(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, dir, true, &stdout); err != nil {
+	if err := Run(client, dir, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -309,10 +343,39 @@ func TestDeployUploadFailureSkipsWait(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, dir, false, &stdout); err == nil {
+	if err := Run(client, dir, false, &stdout, io.Discard); err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
+	if got, want := maskUpload(stdout.String()), "Uploading 1 file (N KB)... \n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
 	assertReadOnceBeforeDeploy(t, client)
+}
+
+func TestDeployArchiveUploadFailureEndsTheLine(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	archivePath := filepath.Join(".", "dist.tar.gz")
+	if err := os.WriteFile(archivePath, []byte("fake tarball content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &mockClient{
+		deployFn: func(_ []byte, _ io.Reader) (*api.DeployResult, error) {
+			return nil, errors.New("connection refused")
+		},
+		getSiteFn: flunkGetSite(t),
+	}
+
+	var stdout bytes.Buffer
+	if err := Run(client, archivePath, false, &stdout, io.Discard); err == nil {
+		t.Fatal("Run() expected error, got nil")
+	}
+	if got, want := maskUpload(stdout.String()), "Uploading dist.tar.gz (N KB)... \n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
 }
 
 func TestDeployArchive(t *testing.T) {
@@ -340,7 +403,7 @@ func TestDeployArchive(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, archivePath, false, &stdout); err != nil {
+	if err := Run(client, archivePath, false, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 
@@ -367,7 +430,7 @@ func TestDeployNotLoggedIn(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, ".", false, &stdout)
+	err := Run(client, ".", false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -390,7 +453,7 @@ func TestDeployNoConfig(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, ".", false, &stdout)
+	err := Run(client, ".", false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -413,7 +476,7 @@ func TestDeployPathNotFound(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, "/nonexistent/path", false, &stdout)
+	err := Run(client, "/nonexistent/path", false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -442,7 +505,7 @@ func TestDeployUnsupportedFile(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, zipPath, false, &stdout)
+	err := Run(client, zipPath, false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -475,7 +538,7 @@ func TestDeployEmptyDirectory(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
+	err := Run(client, dir, false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -483,6 +546,22 @@ func TestDeployEmptyDirectory(t *testing.T) {
 		t.Errorf("error = %q, want 'directory is empty'", err.Error())
 	}
 	assertReadOnceBeforeDeploy(t, client)
+}
+
+// The directory is scanned before it is packed, and the pack's own walk is
+// held to the same refusals because the tree can change in between, so this
+// calls the pack step alone to pin the empty-directory refusal it carries.
+func TestPrepareDirTarballRefusesAnEmptyDirectory(t *testing.T) {
+	dir := t.TempDir()
+
+	info, err := prepareDirTarball(dir, MaxTotalSize)
+	if err == nil {
+		info.reader.Close()
+		t.Fatal("prepareDirTarball() = nil error, want the empty-directory refusal")
+	}
+	if want := "directory is empty: " + dir; err.Error() != want {
+		t.Errorf("prepareDirTarball() error = %q, want %q", err, want)
+	}
 }
 
 func TestDeployUnauthorized(t *testing.T) {
@@ -502,7 +581,7 @@ func TestDeployUnauthorized(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
+	err := Run(client, dir, false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -529,7 +608,7 @@ func TestDeploySiteNotFound(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
+	err := Run(client, dir, false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected error, got nil")
 	}
@@ -539,6 +618,8 @@ func TestDeploySiteNotFound(t *testing.T) {
 	assertReadOnceBeforeDeploy(t, client)
 }
 
+// The lint runs after the site read, which it does not stop the deploy from
+// making, and before anything is uploaded.
 func TestDeployLintsRedirectsBeforeUpload(t *testing.T) {
 	t.Chdir(t.TempDir())
 	setupCredentials(t)
@@ -551,23 +632,14 @@ func TestDeployLintsRedirectsBeforeUpload(t *testing.T) {
 		"_redirects": "/old no-slash-destination\n",
 	})
 
-	client := &mockClient{
-		deployFn: func(_ []byte, _ io.Reader) (*api.DeployResult, error) {
-			t.Error("Deploy should not be called when the lint fails")
-			return nil, errors.New("flunk")
-		},
-		getSiteFn: flunkGetSite(t),
-		preReadFn: flunkGetSite(t),
-	}
+	client := refusingClient(t, nil)
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
-	if err == nil {
-		t.Fatal("Run() expected lint error, got nil")
+	err := Run(client, dir, false, &stdout, io.Discard)
+	if want := "_redirects line 1: to must start with /"; err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %q", err, want)
 	}
-	if !strings.Contains(err.Error(), "to must start with /") {
-		t.Errorf("error = %q, want the line-numbered lint message", err.Error())
-	}
+	assertReadOnceBeforeDeploy(t, client)
 }
 
 func TestDeployIncludesRedirectsAndOmitsConfigKey(t *testing.T) {
@@ -603,7 +675,7 @@ func TestDeployIncludesRedirectsAndOmitsConfigKey(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, dir, true, &stdout); err != nil {
+	if err := Run(client, dir, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	assertReadOnceBeforeDeploy(t, client)
@@ -632,7 +704,7 @@ func TestDeployArchiveSkipsLint(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, archive, true, &stdout); err != nil {
+	if err := Run(client, archive, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run(archive) error = %v, want nil (lint skipped for archives)", err)
 	}
 	if !deployed {
@@ -641,6 +713,7 @@ func TestDeployArchiveSkipsLint(t *testing.T) {
 	assertReadOnceBeforeDeploy(t, client)
 }
 
+// The lint runs after the site read and before anything is uploaded.
 func TestDeployLintsHeadersBeforeUpload(t *testing.T) {
 	t.Chdir(t.TempDir())
 	setupCredentials(t)
@@ -653,23 +726,17 @@ func TestDeployLintsHeadersBeforeUpload(t *testing.T) {
 		"_headers":   "/*\n  Set-Cookie: a=b\n",
 	})
 
-	client := &mockClient{
-		deployFn: func(_ []byte, _ io.Reader) (*api.DeployResult, error) {
-			t.Error("Deploy should not be called when the _headers lint fails")
-			return nil, errors.New("flunk")
-		},
-		getSiteFn: flunkGetSite(t),
-		preReadFn: flunkGetSite(t),
-	}
+	client := refusingClient(t, nil)
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
-	if err == nil {
-		t.Fatal("Run() expected lint error, got nil")
+	err := Run(client, dir, false, &stdout, io.Discard)
+	if err == nil || !strings.HasPrefix(err.Error(), "_headers line 2: Set-Cookie is not supported") {
+		t.Errorf("Run() error = %v, want the line-numbered _headers lint message", err)
 	}
-	if !strings.Contains(err.Error(), "Set-Cookie is not supported") {
-		t.Errorf("error = %q, want the line-numbered _headers lint message", err.Error())
+	if want := headersLintError(t, dir); err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want the lint's own %q", err, want)
 	}
+	assertReadOnceBeforeDeploy(t, client)
 }
 
 func TestDeployIncludesHeadersOmitsConfigKeyAndWarnsOnDrop(t *testing.T) {
@@ -705,7 +772,7 @@ func TestDeployIncludesHeadersOmitsConfigKeyAndWarnsOnDrop(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, dir, true, &stdout); err != nil {
+	if err := Run(client, dir, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Server is managed by the platform and was dropped.") {
@@ -737,7 +804,7 @@ func TestDeployArchiveSkipsHeadersLint(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, archive, true, &stdout); err != nil {
+	if err := Run(client, archive, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run(archive) error = %v, want nil (lint skipped for archives)", err)
 	}
 	if !deployed {
@@ -774,7 +841,7 @@ func TestDeployRefusesADirectoryOverThePlanLimit(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	err := Run(client, dir, false, &stdout)
+	err := Run(client, dir, false, &stdout, io.Discard)
 	if err == nil {
 		t.Fatal("Run() expected the size refusal, got nil")
 	}
@@ -809,7 +876,7 @@ func TestDeployUploadsADirectoryUnderThePlanLimit(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, dir, true, &stdout); err != nil {
+	if err := Run(client, dir, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run() error = %v, want nil at exactly the limit", err)
 	}
 	if !client.deployed {
@@ -862,7 +929,7 @@ func TestDeployFallsBackToTheFixedCeiling(t *testing.T) {
 			}
 
 			var stdout bytes.Buffer
-			if err := Run(client, dir, true, &stdout); err != nil {
+			if err := Run(client, dir, true, &stdout, io.Discard); err != nil {
 				t.Fatalf("Run() error = %v, want the deploy to go ahead", err)
 			}
 			if !client.deployed {
@@ -910,7 +977,7 @@ func TestDeployArchiveReadsTheSiteButIsNotSizeChecked(t *testing.T) {
 	}
 
 	var stdout bytes.Buffer
-	if err := Run(client, archive, true, &stdout); err != nil {
+	if err := Run(client, archive, true, &stdout, io.Discard); err != nil {
 		t.Fatalf("Run(archive) error = %v, want nil (archives are not size-checked)", err)
 	}
 	if !client.deployed {
@@ -968,7 +1035,7 @@ func TestDeployTooLargeNamesTheLimitAsTheServerDoes(t *testing.T) {
 			}
 
 			var stdout bytes.Buffer
-			err = Run(client, dir, false, &stdout)
+			err = Run(client, dir, false, &stdout, io.Discard)
 			want := "upload exceeds " + tc.want + " limit. Reduce your build output and try again"
 			if err == nil || err.Error() != want {
 				t.Errorf("Run() error = %v, want %q", err, want)
@@ -1028,7 +1095,7 @@ func TestDeployRefusesATornDownSite(t *testing.T) {
 			}
 
 			var stdout bytes.Buffer
-			err := Run(client, path, false, &stdout)
+			err := Run(client, path, false, &stdout, io.Discard)
 			if err == nil || err.Error() != want {
 				t.Errorf("Run() error = %v, want %q", err, want)
 			}
@@ -1077,7 +1144,7 @@ func TestDeployStopsOnAConclusiveSiteRead(t *testing.T) {
 				},
 				getSiteFn: flunkGetSite(t),
 			}
-			wantErr := Run(ref, dir, false, io.Discard)
+			wantErr := Run(ref, dir, false, io.Discard, io.Discard)
 			if wantErr == nil {
 				t.Fatal("reference Run() through Deploy returned nil")
 			}
@@ -1092,7 +1159,7 @@ func TestDeployStopsOnAConclusiveSiteRead(t *testing.T) {
 				preReadFn: func(string) (*api.Site, error) { return nil, tc.answer },
 			}
 			var stdout bytes.Buffer
-			err := Run(client, "/nonexistent/path", false, &stdout)
+			err := Run(client, "/nonexistent/path", false, &stdout, io.Discard)
 			if err == nil || err.Error() != wantErr.Error() {
 				t.Errorf("Run() error = %v, want %q, the error the upload gives", err, wantErr)
 			}
@@ -1113,6 +1180,380 @@ func TestDeployStopsOnAConclusiveSiteRead(t *testing.T) {
 	}
 }
 
+// refusingClient is a client whose upload fails the test, with preRead
+// answering the site read (nil for a site with no quota block) and no
+// freshness poll allowed.
+func refusingClient(t *testing.T, preRead func(string) (*api.Site, error)) *mockClient {
+	t.Helper()
+	return &mockClient{
+		deployFn: func(_ []byte, _ io.Reader) (*api.DeployResult, error) {
+			t.Error("Deploy should not be called when a check refuses the deploy")
+			return nil, errors.New("flunk")
+		},
+		getSiteFn: flunkGetSite(t),
+		preReadFn: preRead,
+	}
+}
+
+// redirectsLintError, headersLintError and formsLintError are the lints' own
+// refusals of the files in dir, the reference a deploy that stops on one must
+// return.
+func redirectsLintError(t *testing.T, dir string) string {
+	t.Helper()
+	err := redirects.Lint(dir)
+	if err == nil {
+		t.Fatal("redirects.Lint() = nil, want the fixture's _redirects refused")
+	}
+	return err.Error()
+}
+
+func headersLintError(t *testing.T, dir string) string {
+	t.Helper()
+	_, err := headers.Lint(dir)
+	if err == nil {
+		t.Fatal("headers.Lint() = nil, want the fixture's _headers refused")
+	}
+	return err.Error()
+}
+
+func formsLintError(t *testing.T, dir string) string {
+	t.Helper()
+	err := formsfile.Lint(dir)
+	if err == nil {
+		t.Fatal("formsfile.Lint() = nil, want the fixture's _forms refused")
+	}
+	return err.Error()
+}
+
+// The refusal is the server's message for the same tree, word for word: the
+// first file under the reserved path in packing order, with the count of the
+// others. Nothing is uploaded and nothing is printed on stdout.
+func TestDeployRefusesAFileUnderTheReservedPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	dir := filepath.Join(".", "dist")
+	createFiles(t, dir, map[string]string{
+		"index.html":               "<html></html>",
+		"_kamakiri/logo.png":       "png",
+		"_kamakiri/main.css":       "css",
+		"_kamakiri/scripts/app.js": "js",
+		"_kamakiri/theme.txt":      "txt",
+	})
+
+	client := refusingClient(t, nil)
+
+	var stdout bytes.Buffer
+	err := Run(client, dir, false, &stdout, io.Discard)
+	const want = "/_kamakiri/logo.png is under /_kamakiri/, which is reserved on every site. Rename it or its folder (3 other files are under it too)."
+	if err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %q", err, want)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want nothing before the refusal", stdout.String())
+	}
+	assertReadOnceBeforeDeploy(t, client)
+}
+
+// A directory's checks run in the server's order, so a directory that breaks
+// two adjacent checks gets the refusal of the first. Each tree breaks exactly
+// two, with the second one's fault placed so the walk meets it first wherever
+// the walk decides.
+func TestDeployChecksADirectoryInTheServersOrder(t *testing.T) {
+	const badRedirects = "/old no-slash-destination\n"
+	const badHeaders = "/*\n  Set-Cookie: a=b\n"
+	const badForms = "Contact to=info@toto.com\n"
+
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		quota int64
+		want  func(t *testing.T, dir string) string
+	}{
+		{
+			// _kamakiri sorts before big.bin, so the file under the reserved
+			// path is scanned before the one that takes the tree over the limit.
+			name:  "the size before the reserved path",
+			files: map[string]string{"_kamakiri/logo.png": "png", "big.bin": strings.Repeat("x", 1<<20)},
+			quota: 1 << 20,
+			want: func(*testing.T, string) string {
+				return "upload exceeds 1 MB limit. Reduce your build output and try again"
+			},
+		},
+		{
+			name:  "the reserved path before _redirects",
+			files: map[string]string{"index.html": "home", "_kamakiri/logo.png": "png", "_redirects": badRedirects},
+			want: func(*testing.T, string) string {
+				return "/_kamakiri/logo.png is under /_kamakiri/, which is reserved on every site. Rename it or its folder."
+			},
+		},
+		{
+			name:  "_redirects before _headers",
+			files: map[string]string{"index.html": "home", "_redirects": badRedirects, "_headers": badHeaders},
+			want:  redirectsLintError,
+		},
+		{
+			name:  "_headers before _forms",
+			files: map[string]string{"index.html": "home", "_headers": badHeaders, "_forms": badForms},
+			want:  headersLintError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setupCredentials(t)
+			setupProject(t)
+			dir := filepath.Join(".", "dist")
+			createFiles(t, dir, tc.files)
+
+			var preRead func(string) (*api.Site, error)
+			if tc.quota > 0 {
+				preRead = func(string) (*api.Site, error) { return quotaSite(tc.quota), nil }
+			}
+			client := refusingClient(t, preRead)
+
+			var stdout bytes.Buffer
+			err := Run(client, dir, false, &stdout, io.Discard)
+			if want := tc.want(t, dir); err == nil || err.Error() != want {
+				t.Errorf("Run() error = %v, want %q", err, want)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want nothing before the refusal", stdout.String())
+			}
+			assertReadOnceBeforeDeploy(t, client)
+		})
+	}
+}
+
+// The site read comes before every check of a directory, as the server
+// authenticates and loads the site before it reads the upload: an answer the
+// upload would get too, and a torn-down site, win over a fault in the tree. A
+// read that fails for any other reason leaves the checks to run.
+func TestDeployReadsTheSiteBeforeCheckingADirectory(t *testing.T) {
+	const tornDown = `this site is being torn down or has been torn down. Run "kamakiri teardown" to retry or finish the teardown`
+	reservedTree := map[string]string{"index.html": "home", "_kamakiri/logo.png": "png"}
+	redirectsTree := map[string]string{"index.html": "home", "_redirects": "/old no-slash-destination\n"}
+	formsTree := map[string]string{"index.html": "home", "_forms": "Contact\n"}
+	conclusive := func(answer error) func(*testing.T, string) string {
+		return func(*testing.T, string) string { return api.MapError(answer).Error() }
+	}
+	notInKey := &api.ErrorResponse{
+		Code: "site_not_in_key", Message: "raw",
+		Key:   &api.KeyInfo{ID: "3f2a9c1e", Name: "ci"},
+		Sites: []api.LabeledSite{{ID: "a1b2c3d4", Label: "example.com"}},
+		Site:  &api.LabeledSite{ID: "e5f6a7b8", Label: "other.example.com"},
+	}
+	unauthorized := &api.ErrorResponse{Code: "unauthorized", Message: "Unauthorized."}
+
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		read  func(string) (*api.Site, error)
+		want  func(*testing.T, string) string
+	}{
+		{"unauthorized", redirectsTree,
+			func(string) (*api.Site, error) { return nil, unauthorized }, conclusive(unauthorized)},
+		{"site not found", redirectsTree,
+			func(string) (*api.Site, error) {
+				return nil, &api.ErrorResponse{Code: "site_not_found", Message: "Site not found."}
+			},
+			conclusive(&api.ErrorResponse{Code: "site_not_found", Message: "Site not found."})},
+		{"site not in key", redirectsTree,
+			func(string) (*api.Site, error) { return nil, notInKey }, conclusive(notInKey)},
+		{"upgrade required", redirectsTree,
+			func(string) (*api.Site, error) { return nil, api.ErrUpgradeRequired }, conclusive(api.ErrUpgradeRequired)},
+		{"torn down", redirectsTree,
+			func(string) (*api.Site, error) { return &api.Site{ID: "site123", Status: "deleted"}, nil },
+			func(*testing.T, string) string { return tornDown }},
+		{"unauthorized, with a file under the reserved path", reservedTree,
+			func(string) (*api.Site, error) { return nil, unauthorized }, conclusive(unauthorized)},
+		{"site not found, with a bad _forms", formsTree,
+			func(string) (*api.Site, error) {
+				return nil, &api.ErrorResponse{Code: "site_not_found", Message: "Site not found."}
+			},
+			conclusive(&api.ErrorResponse{Code: "site_not_found", Message: "Site not found."})},
+		{"torn down, with a bad _forms", formsTree,
+			func(string) (*api.Site, error) { return &api.Site{ID: "site123", Status: "deleted"}, nil },
+			func(*testing.T, string) string { return tornDown }},
+		{"a transport failure leaves the _forms lint to refuse", formsTree,
+			func(string) (*api.Site, error) { return nil, errors.New("connection refused") }, formsLintError},
+		{"a transport failure leaves the lint to refuse", redirectsTree,
+			func(string) (*api.Site, error) { return nil, errors.New("connection refused") }, redirectsLintError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			setupCredentials(t)
+			setupProject(t)
+			dir := filepath.Join(".", "dist")
+			createFiles(t, dir, tc.files)
+			client := refusingClient(t, tc.read)
+
+			var stdout bytes.Buffer
+			err := Run(client, dir, false, &stdout, io.Discard)
+			if want := tc.want(t, dir); err == nil || err.Error() != want {
+				t.Errorf("Run() error = %v, want %q", err, want)
+			}
+			if tc.name == "upgrade required" && err != api.ErrUpgradeRequired {
+				t.Errorf("Run() error = %#v, want the upgrade sentinel itself", err)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want nothing before the refusal", stdout.String())
+			}
+			assertReadOnceBeforeDeploy(t, client)
+		})
+	}
+}
+
+// The _forms lint runs last among a directory's checks, and its refusal is the
+// server's message for the same file, word for word, with nothing uploaded and
+// nothing printed on stdout.
+func TestDeployLintsFormsBeforeUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	dir := filepath.Join(".", "dist")
+	createFiles(t, dir, map[string]string{
+		"index.html": "<html></html>",
+		"_redirects": "/old/ /new/ 301\n",
+		"_headers":   "/*\n  X-Custom: v\n",
+		"_forms":     "# forms\ncontact to=info@toto.com\nnews colour=blue\n",
+	})
+
+	client := refusingClient(t, nil)
+
+	var stdout bytes.Buffer
+	err := Run(client, dir, false, &stdout, io.Discard)
+	const want = "_forms line 3: unknown option colour=blue; the options are to= and success="
+	if err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %q", err, want)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want nothing before the refusal", stdout.String())
+	}
+	assertReadOnceBeforeDeploy(t, client)
+}
+
+// The _headers warnings are printed once every check has passed, the _forms
+// lint included, so a deploy that _forms stops prints none.
+func TestDeployPrintsTheHeadersWarningsOnlyOnceFormsPasses(t *testing.T) {
+	const warnedHeaders = "/*\n  X-Custom: v\n  Server: leak\n"
+	const warning = "_headers line 3: Server is managed by the platform and was dropped."
+
+	t.Run("a bad _forms", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		setupCredentials(t)
+		setupProject(t)
+		dir := filepath.Join(".", "dist")
+		createFiles(t, dir, map[string]string{"index.html": "home", "_headers": warnedHeaders, "_forms": "contact to=\n"})
+		client := refusingClient(t, nil)
+
+		var stdout bytes.Buffer
+		err := Run(client, dir, false, &stdout, io.Discard)
+		if want := "_forms line 1: to= is empty"; err == nil || err.Error() != want {
+			t.Errorf("Run() error = %v, want %q", err, want)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout = %q, want no warning before the refusal", stdout.String())
+		}
+		assertReadOnceBeforeDeploy(t, client)
+	})
+
+	t.Run("a good _forms", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		setupCredentials(t)
+		setupProject(t)
+		dir := filepath.Join(".", "dist")
+		createFiles(t, dir, map[string]string{"index.html": "home", "_headers": warnedHeaders, "_forms": "contact to=info@toto.com\n"})
+		client := &mockClient{
+			deployFn: func(_ []byte, tarball io.Reader) (*api.DeployResult, error) {
+				io.Copy(io.Discard, tarball)
+				return &api.DeployResult{URL: "https://shop.example.com", DeployID: "20260401-120000-000"}, nil
+			},
+			getSiteFn: flunkGetSite(t),
+		}
+
+		var stdout bytes.Buffer
+		if err := Run(client, dir, true, &stdout, io.Discard); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if first, _, _ := strings.Cut(stdout.String(), "\n"); first != warning {
+			t.Errorf("stdout = %q, want it to open with %q", stdout.String(), warning)
+		}
+		if !client.deployed {
+			t.Error("Deploy was not called")
+		}
+		assertReadOnceBeforeDeploy(t, client)
+	})
+}
+
+// An archive is not checked, so a _forms in one that the server will refuse
+// is uploaded as it is, for the server to refuse.
+func TestDeployArchiveSkipsFormsLint(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	src := t.TempDir()
+	createFiles(t, src, map[string]string{"index.html": "home", "_forms": "Contact\n"})
+	archive := writeArchive(t, src)
+
+	client := &mockClient{
+		deployFn: func(_ []byte, tarball io.Reader) (*api.DeployResult, error) {
+			entries := extractTarballEntries(t, tarball)
+			found := false
+			for _, name := range entries {
+				if name == "_forms" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("tarball entries %v missing _forms", entries)
+			}
+			return &api.DeployResult{URL: "https://shop.example.com", DeployID: "20260401-120000-000"}, nil
+		},
+		getSiteFn: flunkGetSite(t),
+	}
+
+	var stdout bytes.Buffer
+	if err := Run(client, archive, true, &stdout, io.Discard); err != nil {
+		t.Fatalf("Run(archive) error = %v, want nil (an archive is not checked)", err)
+	}
+	if !client.deployed {
+		t.Error("Deploy was not called for the archive")
+	}
+	assertReadOnceBeforeDeploy(t, client)
+}
+
+// An archive is not scanned, so a file under the reserved path in one is left
+// for the server to refuse, as its _redirects and _headers are.
+func TestDeployArchiveIsNotCheckedForTheReservedPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	src := t.TempDir()
+	createFiles(t, src, map[string]string{"index.html": "home", "_kamakiri/logo.png": "png"})
+	archive := writeArchive(t, src)
+
+	client := &mockClient{
+		deployFn: func(_ []byte, tarball io.Reader) (*api.DeployResult, error) {
+			io.Copy(io.Discard, tarball)
+			return &api.DeployResult{URL: "https://shop.example.com", DeployID: "20260401-120000-000"}, nil
+		},
+		getSiteFn: flunkGetSite(t),
+	}
+
+	var stdout bytes.Buffer
+	if err := Run(client, archive, true, &stdout, io.Discard); err != nil {
+		t.Fatalf("Run(archive) error = %v, want nil (an archive is not scanned)", err)
+	}
+	if !client.deployed {
+		t.Error("Deploy was not called for the archive")
+	}
+	assertReadOnceBeforeDeploy(t, client)
+}
+
 func writeArchive(t *testing.T, srcDir string) string {
 	t.Helper()
 	r, _, err := Create(srcDir, MaxTotalSize)
@@ -1131,4 +1572,236 @@ func writeArchive(t *testing.T, srcDir string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// The deploy a block test uploads, its sync attempt and the form its change
+// added, whose confirmation mail was sent.
+const (
+	blockDeployID      = "20260401-120000-000"
+	blockSyncAttemptID = 42
+)
+
+// formsWithAChange answers SiteForms with a change of the deploy blockDeployID
+// that added one form, sent its destination a confirmation mail and stopped
+// declaring another.
+func formsWithAChange(string, int64) (*api.FormList, error) {
+	return &api.FormList{
+		Forms: []api.Form{{
+			ID: "f_7Hq2xK9pLm", Label: "toto.com/contact", State: "waiting",
+			To: api.FormTo{Address: "info@toto.com", State: "waiting"},
+		}},
+		Site: &api.LabeledSite{ID: "site123", Label: "toto.com"},
+		Change: &api.FormsChange{
+			Kind: "deploy", DeployID: blockDeployID,
+			Declared:         []api.DeclaredForm{{ID: "f_7Hq2xK9pLm", Label: "toto.com/contact", To: &api.ChangeDestination{Address: "info@toto.com"}}},
+			Added:            []api.ChangedForm{{ID: "f_7Hq2xK9pLm", Label: "toto.com/contact"}},
+			Confirmations:    []api.ChangeConfirmation{{Address: "info@toto.com", Status: "sent"}},
+			NoLongerDeclared: []api.ChangedForm{{ID: "f_9Pm4wQ2zRt", Label: "toto.com/old-contact"}},
+		},
+	}, nil
+}
+
+func liveDeploy(string) ([]api.Deploy, error) {
+	return []api.Deploy{{ID: blockDeployID, Status: "live"}}, nil
+}
+
+// wantFormsBlock is the block formsWithAChange and liveDeploy print.
+const wantFormsBlock = "Forms:\n" +
+	"  toto.com/contact  info@toto.com  waiting for confirmation  (new)\n" +
+	"    We sent a confirmation link to info@toto.com, from Kamakiri.\n" +
+	"    If it does not arrive, ask the owner of info@toto.com to look in spam.\n" +
+	"    Posts are stored meanwhile, and mailed once it confirms. Run `kamakiri email register info@toto.com` to follow it.\n" +
+	"! toto.com/old-contact is no longer declared by this deploy; posts to it are refused.\n" +
+	"  If you did not remove it, check that your build copies _forms into the output.\n"
+
+// blockClient deploys blockDeployID with its sync attempt, answers the wait's
+// polls with poll, and answers the Forms block's reads with formsWithAChange
+// and liveDeploy.
+func blockClient(poll func(string) (*api.Site, error)) *mockClient {
+	return &mockClient{
+		deployFn: func(_ []byte, tarball io.Reader) (*api.DeployResult, error) {
+			io.Copy(io.Discard, tarball)
+			return &api.DeployResult{URL: "https://shop.example.com", DeployID: blockDeployID, SyncAttemptID: blockSyncAttemptID}, nil
+		},
+		getSiteFn:     poll,
+		siteFormsFn:   formsWithAChange,
+		listDeploysFn: liveDeploy,
+	}
+}
+
+// setupBlockDeploy links a site and writes a directory to deploy, returning it.
+func setupBlockDeploy(t *testing.T) string {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+	dir := filepath.Join(".", "dist")
+	createFiles(t, dir, map[string]string{"index.html": "home"})
+	return dir
+}
+
+// maskUpload replaces the measured upload duration and size, which are never
+// the same twice.
+func maskUpload(out string) string {
+	masked := regexp.MustCompile(`\(\d+\.\d+s\)`).ReplaceAllString(out, "(Ns)")
+	return regexp.MustCompile(`\(\d+\.\d+ KB\)`).ReplaceAllString(masked, "(N KB)")
+}
+
+const deployNarrative = "Uploading 1 file (N KB)... done (Ns).\n" +
+	"Deploying...\n" +
+	"\n" +
+	"Deploy: " + blockDeployID + "\n"
+
+// The block follows the line the wait ended on, on stdout, read with the
+// deploy's own sync attempt, and the run returns the wait's own result.
+func TestDeployPrintsTheFormsBlockAfterTheWait(t *testing.T) {
+	blocked := blockedSite(api.Blocker{Provider: "webaccel", Host: "shop.example.com", Reason: "credentials_rejected"})
+	for _, tc := range []struct {
+		name    string
+		site    *api.Site
+		wantErr error
+		ending  string
+	}{
+		{"live", freshSite("https://shop.example.com"), nil, "✓ live: https://shop.example.com\n"},
+		{"a blocked flush", blocked, freshness.ErrFlushBlocked,
+			"✗ Deployed, but the WebAccel cache was not flushed: the stored credentials were rejected.\n" +
+				"  Run kamakiri cdn credentials to update them; once they are accepted the flush retries and completes on its own.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupBlockDeploy(t)
+			client := blockClient(func(string) (*api.Site, error) { return tc.site, nil })
+
+			var stdout, stderr bytes.Buffer
+			err := Run(client, dir, false, &stdout, &stderr)
+			if err != tc.wantErr {
+				t.Errorf("Run() error = %#v, want the wait's own %#v", err, tc.wantErr)
+			}
+			if got, want := maskUpload(stdout.String()), deployNarrative+tc.ending+wantFormsBlock; got != want {
+				t.Errorf("stdout =\n%q\nwant:\n%q", got, want)
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing", stderr.String())
+			}
+			if want := []siteFormsCall{{"site123", blockSyncAttemptID}}; !slices.Equal(client.siteFormsCalls, want) {
+				t.Errorf("SiteForms calls = %v, want %v", client.siteFormsCalls, want)
+			}
+		})
+	}
+}
+
+// A forms read that fails puts its line on stderr and nothing on stdout after
+// the wait's own line, and changes nothing about the run's result.
+func TestDeployPrintsTheCouldNotReadLineOnStderr(t *testing.T) {
+	dir := setupBlockDeploy(t)
+	client := blockClient(func(string) (*api.Site, error) { return freshSite("https://shop.example.com"), nil })
+	client.siteFormsFn = func(string, int64) (*api.FormList, error) { return nil, errors.New("connection refused") }
+
+	var stdout, stderr bytes.Buffer
+	if err := Run(client, dir, false, &stdout, &stderr); err != nil {
+		t.Errorf("Run() error = %v, want nil: the deploy went live", err)
+	}
+	if got, want := maskUpload(stdout.String()), deployNarrative+"✓ live: https://shop.example.com\n"; got != want {
+		t.Errorf("stdout =\n%q\nwant:\n%q", got, want)
+	}
+	if got, want := stderr.String(), "Could not read this site's forms (connection refused). Run `kamakiri status` to see them.\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+// A wait that ends on a hard error of its own still gets the block, and the
+// run returns that error.
+func TestDeployPrintsTheFormsBlockAfterAHardError(t *testing.T) {
+	dir := setupBlockDeploy(t)
+	client := blockClient(func(string) (*api.Site, error) { return blockedSite(), nil })
+
+	var stdout, stderr bytes.Buffer
+	err := Run(client, dir, false, &stdout, &stderr)
+	if want := i18n.T("freshness.err_block_without_detail"); err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want the wait's own %q", err, want)
+	}
+	if got, want := maskUpload(stdout.String()), deployNarrative+wantFormsBlock; got != want {
+		t.Errorf("stdout =\n%q\nwant:\n%q", got, want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want nothing", stderr.String())
+	}
+}
+
+// interruptOnFirstPoll answers every poll of the wait with a pending verdict,
+// and on the first sends this process an interrupt, which the wait's own
+// signal handler, installed before its first poll, reads as a Ctrl-C.
+func interruptOnFirstPoll(t *testing.T) func(string) (*api.Site, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("an interrupt cannot be sent to the process itself on Windows")
+	}
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := false
+	return func(string) (*api.Site, error) {
+		if !sent {
+			sent = true
+			if err := self.Signal(os.Interrupt); err != nil {
+				t.Errorf("sending the interrupt: %v", err)
+			}
+		}
+		return &api.Site{Freshness: &api.Freshness{State: "pending", Pending: []api.PendingTarget{{Axis: "edge"}}}}, nil
+	}
+}
+
+// Ctrl-C, a refused CLI version and a teardown each end the run with no Forms
+// block and no forms read, and the run returns the wait's own error.
+func TestDeployPrintsNoFormsBlockAfterThreeEndings(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		poll    func(t *testing.T) func(string) (*api.Site, error)
+		wantErr error
+	}{
+		{"Ctrl-C", interruptOnFirstPoll, freshness.ErrInterrupted},
+		{"a refused version", func(*testing.T) func(string) (*api.Site, error) {
+			return func(string) (*api.Site, error) { return nil, api.ErrUpgradeRequired }
+		}, api.ErrUpgradeRequired},
+		{"a teardown", func(*testing.T) func(string) (*api.Site, error) {
+			return func(string) (*api.Site, error) { return blockedSite(api.Blocker{Reason: "site_torn_down"}), nil }
+		}, freshness.ErrSiteTornDown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupBlockDeploy(t)
+			client := blockClient(tc.poll(t))
+
+			var stdout, stderr bytes.Buffer
+			err := Run(client, dir, false, &stdout, &stderr)
+			if err != tc.wantErr {
+				t.Errorf("Run() error = %#v, want the wait's own %#v", err, tc.wantErr)
+			}
+			if strings.Contains(stdout.String(), "Forms:") {
+				t.Errorf("stdout = %q, want no Forms block", stdout.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing", stderr.String())
+			}
+			if len(client.siteFormsCalls) != 0 || client.listDeploys != 0 {
+				t.Errorf("forms reads = %v and %d deploy lists, want none", client.siteFormsCalls, client.listDeploys)
+			}
+		})
+	}
+}
+
+// --no-wait returns before the deploy is live, so it reads no forms.
+func TestDeployNoWaitPrintsNoFormsBlock(t *testing.T) {
+	dir := setupBlockDeploy(t)
+	client := blockClient(flunkGetSite(t))
+
+	var stdout, stderr bytes.Buffer
+	if err := Run(client, dir, true, &stdout, &stderr); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if strings.Contains(stdout.String(), "Forms:") || stderr.Len() != 0 {
+		t.Errorf("stdout = %q, stderr = %q, want no Forms block and nothing on stderr", stdout.String(), stderr.String())
+	}
+	if len(client.siteFormsCalls) != 0 || client.listDeploys != 0 {
+		t.Errorf("forms reads = %v and %d deploy lists, want none", client.siteFormsCalls, client.listDeploys)
+	}
 }

@@ -21,6 +21,14 @@ func TestLoadJapanese(t *testing.T) {
 	}
 }
 
+func TestGroupThousands(t *testing.T) {
+	for n, want := range map[int]string{0: "0", 999: "999", 1000: "1,000", 20000: "20,000", 1234567: "1,234,567"} {
+		if got := GroupThousands(n); got != want {
+			t.Errorf("GroupThousands(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
 func TestTf(t *testing.T) {
 	Load("en")
 

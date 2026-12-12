@@ -12,6 +12,7 @@ import (
 	"github.com/kamakiri-labs/kamakiri/internal/core"
 	"github.com/kamakiri-labs/kamakiri/internal/dns"
 	"github.com/kamakiri-labs/kamakiri/internal/domain"
+	"github.com/kamakiri-labs/kamakiri/internal/forms"
 	"github.com/kamakiri-labs/kamakiri/internal/freshness"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
 	"github.com/kamakiri-labs/kamakiri/internal/keyname"
@@ -80,12 +81,16 @@ func label(text string) string {
 	return i18n.Pad(text, labelColumn())
 }
 
-// SiteClient is the interface used by status to fetch site info.
-// May be nil if no credentials are available.
+// SiteClient is the interface used by status to fetch site info: the site,
+// its domains, its CDN status and its forms. May be nil if no credentials are
+// available.
 type SiteClient interface {
 	GetSite(id string) (*api.Site, error)
 	ListDomains(siteID string) (*api.DomainList, error)
 	CDNStatus(siteID string) (*api.CDNStatusResponse, error)
+
+	// SiteForms backs the Forms block, read with no change asked for.
+	SiteForms(siteID string, change int64) (*api.FormList, error)
 
 	// CurrentKey backs the Key row: the server's description of the key the
 	// client sends, and its verdict on whether that key still works.
@@ -106,8 +111,10 @@ type SiteClient interface {
 // from it because the two mean different things: drift is a finding about the
 // site, the error is status being unable to vouch for it, whether because nobody
 // is logged in, the credentials file cannot be read, the server rejected the key
-// or could not be asked about it, or a read failed. The page is rendered as far
-// as it got, and the caller owns printing the error after it.
+// or could not be asked about it, or a read failed (the key's description, the
+// site, its domains, its CDN status or its forms). The page is rendered as far
+// as it got, and the caller owns printing the error after it. A form that is
+// not ready is shown on the page and changes neither the bool nor the error.
 func Run(out io.Writer, version, baseURL string, client SiteClient, verbose bool) (bool, error) {
 	return run(out, io.Discard, version, baseURL, client, verbose, false)
 }
@@ -250,11 +257,11 @@ func readCredentials() credentials {
 	return credentials{location: credPath, loggedIn: loggedIn}
 }
 
-// runSite renders the linked site's part of the page and returns its drift
-// signal and the failure that stopped it. credErr is what stops this run from
-// vouching for this machine, nil only while a key the server has not refused is
-// in hand. keyKind is that key's kind as the server described it, or "" when it
-// could not be described.
+// runSite renders the linked site's part of the page, the Forms block last,
+// and returns its drift signal and the failure that stopped it. credErr is
+// what stops this run from vouching for this machine, nil only while a key the
+// server has not refused is in hand. keyKind is that key's kind as the server
+// described it, or "" when it could not be described.
 func runSite(out, errOut io.Writer, client SiteClient, credErr error, keyKind string, verbose, recheck bool) (bool, error) {
 	config, err := core.LoadProject()
 	if config == nil && err == nil {
@@ -392,7 +399,22 @@ func runSite(out, errOut io.Writer, client SiteClient, credErr error, keyKind st
 	// a different remediation.
 	blockedHosts := blockedHostSet(site)
 
-	return renderPerDomainStatus(out, result.Domains, cdnResult, verbose, rechecked, blockedHosts), nil
+	drift := renderPerDomainStatus(out, result.Domains, cdnResult, verbose, rechecked, blockedHosts)
+
+	// The gate is the desired status rather than the teardown branch above,
+	// since a site tearing down renders on to here: once a teardown has been
+	// accepted the site's forms are going away with it, as its freshness is.
+	if site.Status == "deleted" {
+		return drift, nil
+	}
+	// The forms answer carries text from a `_forms` file, so a failure is
+	// worded as the forms commands word it, held to the display rule.
+	list, err := client.SiteForms(config.ID, 0)
+	if err != nil {
+		return drift, forms.MapError(err)
+	}
+	forms.PrintSiteForms(out, list, config.ID)
+	return drift, nil
 }
 
 // renderFreshnessBlock prints the site-level freshness lines: whether the

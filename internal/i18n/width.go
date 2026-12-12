@@ -13,7 +13,7 @@ import (
 func Width(s string) int {
 	columns := 0
 	for _, r := range s {
-		columns += runeWidth(r)
+		columns += RuneWidth(r)
 	}
 	return columns
 }
@@ -28,7 +28,10 @@ func Pad(s string, w int) string {
 	return s
 }
 
-func runeWidth(r rune) int {
+// RuneWidth returns the number of terminal columns r occupies: two for an East
+// Asian wide or fullwidth rune, zero for a combining mark, one otherwise. Width
+// is its sum over a string.
+func RuneWidth(r rune) int {
 	// A combining mark renders on top of the character before it and takes no
 	// column of its own. It needs its own check because the width tables have
 	// no kind for it.

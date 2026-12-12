@@ -40,6 +40,9 @@ func TestParseAccepted(t *testing.T) {
 		{"multi space and tab separation", "/a \t  /b\t301"},
 		{"non-scheme colon target", "/old /a:b"},
 		{"root target", "/old /"},
+		{"the reserved name in a deeper source", "/a/_kamakiri /b"},
+		{"the reserved path in the target's query", "/a /thanks?next=/_kamakiri/sent"},
+		{"the reserved path in the target's fragment", "/a /thanks#/_kamakiri"},
 	}
 
 	for _, tt := range tests {
@@ -125,6 +128,28 @@ func TestParseRejectionsRenderTheWholeLine(t *testing.T) {
 			"_redirects line 2: from: wildcard * is only allowed as the last character"},
 		{"destination wildcard without a source one", "/a /b/:splat",
 			"_redirects line 2: to ends with * but from does not"},
+		{"a reserved source", "/_kamakiri/x /b",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved target", "/a /_kamakiri/x",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved source with an encoded CR in the target", "/_kamakiri/x /b%0d",
+			"_redirects line 2: to contains encoded CRLF characters"},
+		{"a reserved target holding an encoded LF", "/a /_kamakiri/x%0a",
+			"_redirects line 2: to contains encoded CRLF characters"},
+		{"a reserved source whose wildcard is away from the end", "/_kamakiri/a*b /x",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a source whose wildcard is away from the end, with a reserved target", "/a*b /_kamakiri/x",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved wildcard source with an exact target", "/_kamakiri/* /x",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved target with a query", "/a /_kamakiri?a=1",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved target with a fragment", "/a /_kamakiri#x",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved splat target", "/a/* /_kamakiri/:splat",
+			"_redirects line 2: /_kamakiri/ is reserved"},
+		{"a reserved target with an encoded underscore", "/a /%5Fkamakiri/x",
+			"_redirects line 2: /_kamakiri/ is reserved"},
 	}
 
 	for _, tt := range tests {
@@ -154,6 +179,19 @@ func TestParseRejectionFrameInJapanese(t *testing.T) {
 	}
 	if want := "_redirects 2行目: 強制リダイレクト（末尾の '!'）には対応していません"; err.Error() != want {
 		t.Errorf("Parse(forced rule) error =\n  %q\nwant:\n  %q", err.Error(), want)
+	}
+}
+
+func TestParseReservedRuleInJapanese(t *testing.T) {
+	i18n.Load("ja")
+	t.Cleanup(func() { i18n.Load("en") })
+
+	err := Parse([]byte("# a comment\n/a /_kamakiri/x"))
+	if err == nil {
+		t.Fatal("Parse(reserved target) = nil, want error")
+	}
+	if want := "_redirects 2行目: /_kamakiri/ は予約されています"; err.Error() != want {
+		t.Errorf("Parse(reserved target) error =\n  %q\nwant:\n  %q", err.Error(), want)
 	}
 }
 

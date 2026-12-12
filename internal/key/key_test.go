@@ -1112,8 +1112,8 @@ func TestCreateWordsTheServersRefusals(t *testing.T) {
 		},
 		{
 			"invalid_request",
-			&api.ErrorResponse{Code: "invalid_request", Message: "sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes."},
-			"sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes.",
+			&api.ErrorResponse{Code: "invalid_request", Message: "sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes with no control characters."},
+			"sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes with no control characters.",
 		},
 		{
 			"unauthorized",
@@ -1179,8 +1179,8 @@ func TestCreateWithoutSiteWordsOnlyAnUnmatchedSiteAsTheLinkedOne(t *testing.T) {
 		},
 		{
 			"invalid_request",
-			&api.ErrorResponse{Code: "invalid_request", Message: "sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes."},
-			"sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes.",
+			&api.ErrorResponse{Code: "invalid_request", Message: "sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes with no control characters."},
+			"sites must be a list of 1 to 100 site references, each a non-empty string of at most 253 bytes with no control characters.",
 		},
 		{
 			"unauthorized",

@@ -11,6 +11,7 @@ import (
 	"github.com/kamakiri-labs/kamakiri/internal/api"
 	"github.com/kamakiri-labs/kamakiri/internal/core"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
+	"github.com/kamakiri-labs/kamakiri/internal/streamui"
 )
 
 // regColumnGap separates two columns of the registration tables. They are laid
@@ -149,24 +150,12 @@ func watchRegisterCtx(ctx context.Context, client APIClient, name, txtName strin
 // the registration vanishes or the reads keep failing.
 func registerWatch(client APIClient, name, txtName string, out io.Writer, opts watchOpts) error {
 	start := opts.now()
-	transientLines := 0
 
 	const statusFetchBudget = 10
 	consecutiveFailures := 0
 
-	clear := func() {
-		if transientLines > 0 && opts.isTTY {
-			fmt.Fprintf(out, "\033[%dA\033[J", transientLines)
-		}
-		transientLines = 0
-	}
-	showTransient := func(lines ...string) {
-		clear()
-		for _, l := range lines {
-			fmt.Fprintln(out, l)
-		}
-		transientLines = len(lines)
-	}
+	r := streamui.New(out, opts.isTTY)
+	clear, showTransient := r.Clear, r.Transient
 
 	for {
 		list, err := client.ListRegistrations()

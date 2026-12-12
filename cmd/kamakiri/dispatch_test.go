@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +38,8 @@ const usageBlock = "Usage: kamakiri <command>\n" +
 	"  cdn         Manage CDN (cloudflare/webaccel/none/cleanup/verify/credentials/status/purge)\n" +
 	"  domain      Manage custom domains (register/unregister/verify/set/unset/add/remove/list)\n" +
 	"  subdomain   Get or set the site subdomain\n" +
+	"  forms       Show your forms, read what they stored and test them (list/show/submissions/test)\n" +
+	"  email       Register and list the addresses your forms can mail (register/list)\n" +
 	"  version     Print the CLI version (--version, -v)\n" +
 	"  language    Show or set the CLI language (en/ja)\n" +
 	"  upgrade     Update the CLI to the latest release\n" +
@@ -1993,6 +1996,70 @@ func TestStatusExitsWhenItCannotVouch(t *testing.T) {
 	})
 }
 
+// A Forms block whose read fails puts its one line on stderr, never on stdout,
+// after a deploy or a rollback that went live, and the command still exits 0.
+func TestFormsBlockCouldNotReadLineGoesToStderrThroughTheDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       func(dir string) []string
+		wantStdout string
+	}{
+		{"rollback", func(string) []string { return []string{"rollback", "20260228-091500-712"} },
+			"Rolled back to 20260228-091500-712\n✓ live: https://shop.example.com\n"},
+		{"deploy", func(dir string) []string { return []string{"deploy", dir} }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinDispatchEnvironment(t)
+			t.Cleanup(func() { api.SetKeyFromEnvironment(false) })
+			t.Chdir(t.TempDir())
+			if err := core.SaveProject(&core.ProjectConfig{Version: 1, Kind: "pages", ID: "site123"}); err != nil {
+				t.Fatalf("SaveProject: %v", err)
+			}
+			if err := core.SaveCredentials("kk_live_fromfile", "user@example.com"); err != nil {
+				t.Fatalf("SaveCredentials: %v", err)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("home"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "POST":
+					io.WriteString(w, `{"url":"https://shop.example.com","deploy_id":"20260228-091500-712","sync_attempt_id":7}`)
+				case r.URL.Path == "/v1/pages/sites/site123":
+					io.WriteString(w, `{"id":"site123","freshness":{"state":"fresh","live_url":"https://shop.example.com"}}`)
+				case r.URL.Path == "/v1/forms":
+					w.WriteHeader(http.StatusBadRequest)
+					io.WriteString(w, `{"code":"forms_unavailable","message":"Forms are unavailable."}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					io.WriteString(w, `{"code":"not_found","message":"not found"}`)
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("KAMAKIRI_API_URL", server.URL)
+
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args(dir), strings.NewReader(""), &stdout, &stderr)
+
+			if code != 0 {
+				t.Fatalf("exited %d, want 0; stderr: %q", code, stderr.String())
+			}
+			const line = "Could not read this site's forms (Forms are unavailable.). Run `kamakiri status` to see them.\n"
+			if got := stderr.String(); got != line {
+				t.Errorf("stderr = %q, want %q", got, line)
+			}
+			if strings.Contains(stdout.String(), "Could not read") {
+				t.Errorf("stdout = %q, want no could-not-read line", stdout.String())
+			}
+			if tc.wantStdout != "" && stdout.String() != tc.wantStdout {
+				t.Errorf("stdout = %q, want %q", stdout.String(), tc.wantStdout)
+			}
+		})
+	}
+}
+
 // A directory with no linked site is a finding the page states, not a reason
 // to fail: the page ends with the sentence naming `kamakiri init`, stderr stays
 // empty and the exit is 0.
@@ -2064,6 +2131,8 @@ func TestStatusDriftExitsWithALine(t *testing.T) {
 			}}
 		case r.URL.Path == "/v1/pages/cdn/status":
 			body = api.CDNStatusResponse{CDNMode: "cloudflare", Provider: "cloudflare"}
+		case r.URL.Path == "/v1/forms":
+			body = api.FormList{Forms: []api.Form{}, UnknownNames: &api.FormRefused{ByReason: map[string]int{}}}
 		case r.URL.Path == "/v1/keys/current":
 			body = statusKey()
 		default:
@@ -2219,6 +2288,8 @@ func TestStatusRecheckWarningRidesTheDispatch(t *testing.T) {
 			}}
 		case r.URL.Path == "/v1/pages/cdn/status":
 			body = api.CDNStatusResponse{CDNMode: "none", Provider: "none"}
+		case r.URL.Path == "/v1/forms":
+			body = api.FormList{Forms: []api.Form{}, UnknownNames: &api.FormRefused{ByReason: map[string]int{}}}
 		case r.URL.Path == "/v1/keys/current":
 			body = statusKey()
 		default:
@@ -2303,6 +2374,8 @@ func TestStatusWithADeployKeyRidesTheDispatch(t *testing.T) {
 				}}}
 			case r.URL.Path == "/v1/pages/cdn/status":
 				body = api.CDNStatusResponse{CDNMode: "none", Provider: "none"}
+			case r.URL.Path == "/v1/forms":
+				body = api.FormList{Forms: []api.Form{}, UnknownNames: &api.FormRefused{ByReason: map[string]int{}}}
 			default:
 				w.WriteHeader(http.StatusNotFound)
 				io.WriteString(w, `{"code":"not_found","message":"not found"}`)
@@ -3335,4 +3408,533 @@ func TestLogoutExitsWhenItCannotRemoveTheRevokedKey(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("credentials.json: Stat() error = %v, want the file still there", err)
 	}
+}
+
+const (
+	usageFormsList        = "Usage: kamakiri forms [list [<site>]]\n"
+	usageFormsShow        = "Usage: kamakiri forms show <form>\n"
+	usageFormsSubmissions = "Usage: kamakiri forms submissions <form> [--all] [--honeypot]\n"
+	usageFormsTest        = "Usage: kamakiri forms test <form>\n"
+)
+
+// The forms arm refuses a command line it cannot parse before anything is
+// sent, and echoes what it refuses escaped, a flag's value cut off.
+func TestFormsCommandLineGoldens(t *testing.T) {
+	runGoldens(t, []golden{
+		{name: "show without a form", args: []string{"forms", "show"}, stderr: usageFormsShow, code: 1},
+		{name: "show with an empty form", args: []string{"forms", "show", ""}, stderr: usageFormsShow, code: 1},
+		{name: "submissions with an empty form", args: []string{"forms", "submissions", "", "--all"}, stderr: usageFormsSubmissions, code: 1},
+		{name: "submissions without a form", args: []string{"forms", "submissions"}, stderr: usageFormsSubmissions, code: 1},
+		{name: "submissions with only its flags", args: []string{"forms", "submissions", "--all", "--honeypot"}, stderr: usageFormsSubmissions, code: 1},
+		{name: "list with an empty site", args: []string{"forms", "list", ""}, stderr: usageFormsList, code: 1},
+		{name: "test without a form", args: []string{"forms", "test"}, stderr: usageFormsTest, code: 1},
+		{name: "test with an empty form", args: []string{"forms", "test", ""}, stderr: usageFormsTest, code: 1},
+		{
+			name:   "test with --no-wait",
+			args:   []string{"forms", "test", "toto.com/contact", "--no-wait"},
+			stderr: usageFormsTest + "Unexpected argument: --no-wait\n",
+			code:   1,
+		},
+		{
+			name:   "test with only --no-wait",
+			args:   []string{"forms", "test", "--no-wait"},
+			stderr: usageFormsTest + "Unexpected argument: --no-wait\n",
+			code:   1,
+		},
+		{
+			name:   "test with two forms",
+			args:   []string{"forms", "test", "toto.com/contact", "x\x1b[31m"},
+			stderr: usageFormsTest + "Unexpected argument: x\\x1B[31m\n",
+			code:   1,
+		},
+		{
+			name:   "test with a valued flag",
+			args:   []string{"forms", "test", "--form=TOPSECRET"},
+			stderr: usageFormsTest + "Unexpected argument: --form\n",
+			code:   1,
+		},
+		{name: "list with a site of only dots", args: []string{"forms", "list", " .. "}, stderr: usageFormsList, code: 1},
+		{
+			name:   "list with two sites",
+			args:   []string{"forms", "list", "toto.com", "tata.com"},
+			stderr: usageFormsList + "Unexpected argument: tata.com\n",
+			code:   1,
+		},
+		{
+			name:   "list with a flag",
+			args:   []string{"forms", "list", "--site=TOPSECRET"},
+			stderr: usageFormsList + "Unexpected argument: --site\n",
+			code:   1,
+		},
+		{
+			name:   "show with two forms",
+			args:   []string{"forms", "show", "toto.com/contact", "x\x1b[31m"},
+			stderr: usageFormsShow + "Unexpected argument: x\\x1B[31m\n",
+			code:   1,
+		},
+		{
+			name:   "show with a flag",
+			args:   []string{"forms", "show", "--all"},
+			stderr: usageFormsShow + "Unexpected argument: --all\n",
+			code:   1,
+		},
+		{
+			name:   "submissions with an unknown flag",
+			args:   []string{"forms", "submissions", "toto.com/contact", "--json"},
+			stderr: usageFormsSubmissions + "Unexpected argument: --json\n",
+			code:   1,
+		},
+		{
+			name:   "submissions with two forms",
+			args:   []string{"forms", "submissions", "--all", "toto.com/contact", "f_7Hq2xK9pLm"},
+			stderr: usageFormsSubmissions + "Unexpected argument: f_7Hq2xK9pLm\n",
+			code:   1,
+		},
+		{
+			name:   "a valued --all",
+			args:   []string{"forms", "submissions", "toto.com/contact", "--all=yes"},
+			stderr: "Error: --all takes no value\n",
+			code:   1,
+		},
+		{
+			name:   "a valued --honeypot",
+			args:   []string{"forms", "submissions", "--honeypot=1", "toto.com/contact"},
+			stderr: "Error: --honeypot takes no value\n",
+			code:   1,
+		},
+	})
+}
+
+// An unknown verb names itself, and a second line names a site to list when
+// the word holds a dot and has a site before any slash. A flag is not a site,
+// and nor is an empty part before the slash.
+func TestFormsUnknownVerbGoldens(t *testing.T) {
+	const hint = "To list a site's forms, run \"kamakiri forms list %s\"\n"
+	runGoldens(t, []golden{
+		{name: "a word", args: []string{"forms", "bogus"}, stderr: "Unknown forms command: bogus\n", code: 1},
+		{
+			name:   "a form address",
+			args:   []string{"forms", "toto.com/contact"},
+			stderr: "Unknown forms command: toto.com/contact\n" + strings.Replace(hint, "%s", "toto.com", 1),
+			code:   1,
+		},
+		{
+			name:   "a site",
+			args:   []string{"forms", "Toto.com"},
+			stderr: "Unknown forms command: Toto.com\n" + strings.Replace(hint, "%s", "Toto.com", 1),
+			code:   1,
+		},
+		{name: "a dotted flag", args: []string{"forms", "--x.y"}, stderr: "Unknown forms command: --x.y\n", code: 1},
+		{name: "a dotted flag with a value", args: []string{"forms", "--x=TOPSECRET.y"}, stderr: "Unknown forms command: --x\n", code: 1},
+		{name: "a dotted word starting with a slash", args: []string{"forms", "/a.b"}, stderr: "Unknown forms command: /a.b\n", code: 1},
+		{
+			name:   "a word to escape",
+			args:   []string{"forms", "bo\x1b[31mgus.com/x\n"},
+			stderr: "Unknown forms command: bo\\x1B[31mgus.com/x\\x0A\n" + strings.Replace(hint, "%s", "bo\\x1B[31mgus.com", 1),
+			code:   1,
+		},
+	})
+}
+
+// With no credential, each verb is refused by the forms package before it
+// sends anything, which also pins that the arm hands each verb over.
+func TestFormsWithoutACredentialGoldens(t *testing.T) {
+	const notLoggedIn = "not logged in. Run \"kamakiri login\", or set KAMAKIRI_API_KEY to an API key\n"
+	runGoldens(t, []golden{
+		{name: "bare", args: []string{"forms"}, stderr: notLoggedIn, code: 1},
+		{name: "list", args: []string{"forms", "list", "toto.com"}, stderr: notLoggedIn, code: 1},
+		{name: "show", args: []string{"forms", "show", "toto.com/contact"}, stderr: notLoggedIn, code: 1},
+		{name: "submissions", args: []string{"forms", "submissions", "--all", "f_7Hq2xK9pLm"}, stderr: notLoggedIn, code: 1},
+		{name: "test", args: []string{"forms", "test", "toto.com/contact"}, stderr: notLoggedIn, code: 1},
+	})
+}
+
+// The arm hands each verb its arguments and stdout: a real dispatch against a
+// server that records what arrived. `forms` alone lists the account, a site is
+// sent as the listing's query, and the switches reach the submissions query in
+// any position.
+func TestFormsArmReachesTheAPI(t *testing.T) {
+	const formJSON = `{"id":"f_7Hq2xK9pLm","name":"contact","label":"toto.com/contact","site":{"id":"s1","label":"toto.com"},` +
+		`"path":"/_kamakiri/forms/contact","declared":true,"state":"ready","to":{"login_address":true,"state":"login_address"},` +
+		`"success_path":null,"hosts":["toto.com"],"stored":{"total":0,"honeypot":0,"by_mail_state":{}},"mailed_today":0,"refused":{"total":0,"by_reason":{}}}`
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		requests []string
+		stdout   string
+	}{
+		{
+			name:     "bare",
+			args:     []string{"forms"},
+			requests: []string{"GET /v1/forms"},
+			stdout:   "FORM              ID            TO             STATE  STORED\ntoto.com/contact  f_7Hq2xK9pLm  login address  ready  0\n",
+		},
+		{
+			name:     "list with a site",
+			args:     []string{"forms", "list", "Toto.com."},
+			requests: []string{"GET /v1/forms?site=toto.com"},
+			stdout:   "FORM              ID            TO             STATE  STORED\ntoto.com/contact  f_7Hq2xK9pLm  login address  ready  0\n",
+		},
+		{
+			name:     "show by address",
+			args:     []string{"forms", "show", "Toto.com/contact"},
+			requests: []string{"GET /v1/forms?site=toto.com"},
+			stdout: "Form:          toto.com/contact (f_7Hq2xK9pLm)\n" +
+				"Action:        /_kamakiri/forms/contact (method=\"post\")\n" +
+				"Accepts from:  toto.com\n" +
+				"To:            login address\n" +
+				"State:         ready\n" +
+				"Success path:  (thank-you page)\n" +
+				"Stored:        0 submissions, 0 honeypot hits\n" +
+				"Mailed today:  0 of 50\n" +
+				"\n" +
+				"Refused posts, last 14 days: none\n",
+		},
+		{
+			name:     "submissions",
+			args:     []string{"forms", "submissions", "--honeypot", "toto.com/contact", "--all"},
+			requests: []string{"GET /v1/forms?site=toto.com", "GET /v1/forms/f_7Hq2xK9pLm/submissions?honeypot=true&limit=100"},
+			stdout:   "No submissions stored for toto.com/contact. Submissions are kept 14 days from arrival.\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinDispatchEnvironment(t)
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.RequestURI())
+				if strings.HasSuffix(r.URL.Path, "/submissions") {
+					io.WriteString(w, `{"submissions":[],"next":null}`)
+					return
+				}
+				io.WriteString(w, `{"forms":[`+formJSON+`]}`)
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("KAMAKIRI_API_KEY", "kk_live_forms")
+			t.Setenv("KAMAKIRI_API_URL", server.URL)
+			t.Cleanup(func() { api.SetKeyFromEnvironment(false) })
+
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args, strings.NewReader(""), &stdout, &stderr)
+			server.Close()
+
+			if code != 0 || stderr.Len() != 0 {
+				t.Fatalf("exited %d with stderr %q, want 0 and nothing", code, stderr.String())
+			}
+			if got := stdout.String(); got != tc.stdout {
+				t.Errorf("stdout:\n%s\nwant:\n%s", got, tc.stdout)
+			}
+			if !slices.Equal(requests, tc.requests) {
+				t.Errorf("requests = %q, want %q", requests, tc.requests)
+			}
+		})
+	}
+}
+
+// The test arm prints a refusal of the start on stderr, and exits 1 with
+// nothing more where the command has already reported its end on stdout: a
+// real dispatch against an API that answers the listing and the start.
+func TestFormsTestArmExitsByHowTheTestEnded(t *testing.T) {
+	const formJSON = `{"id":"f_7Hq2xK9pLm","name":"contact","label":"toto.com/contact","site":{"id":"s1","label":"toto.com"},` +
+		`"path":"/_kamakiri/forms/contact","declared":true,"state":"ready","to":{"login_address":true,"state":"login_address"},` +
+		`"success_path":null,"hosts":["toto.com"],"stored":{"total":0,"honeypot":0,"by_mail_state":{}},"mailed_today":0,"refused":{"total":0,"by_reason":{}}}`
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		start  string
+		stdout string
+		stderr string
+	}{
+		{
+			name:   "a refusal of the start",
+			status: 409,
+			start:  `{"code":"form_not_served","message":"No host is serving."}`,
+			stderr: "no host of toto.com is serving, so the form cannot be posted to. Run \"kamakiri status\" in the site's directory to see its domains\n",
+		},
+		{
+			name:   "a test URL that is not https",
+			status: 201,
+			start:  `{"test":{"id":"t_8Hd3kQ9wZx","url":"http://toto.com/_kamakiri/forms/contact","token":"t_8Hd3kQ9wZx.TOPSECRET","expires_at":"2026-12-10T05:10:00Z"}}`,
+			stdout: "Posting a test submission to http://toto.com/_kamakiri/forms/contact\n" +
+				"✗ the test post could not be sent: the address the server gave is not an https URL this CLI can post to\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinDispatchEnvironment(t)
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.RequestURI())
+				if r.Method == "POST" {
+					w.WriteHeader(tc.status)
+					io.WriteString(w, tc.start)
+					return
+				}
+				io.WriteString(w, `{"forms":[`+formJSON+`]}`)
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("KAMAKIRI_API_KEY", "kk_live_forms")
+			t.Setenv("KAMAKIRI_API_URL", server.URL)
+			t.Cleanup(func() { api.SetKeyFromEnvironment(false) })
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"forms", "test", "Toto.com/contact"}, strings.NewReader(""), &stdout, &stderr)
+			server.Close()
+
+			if code != 1 {
+				t.Errorf("exit code = %d, want 1", code)
+			}
+			if stdout.String() != tc.stdout || stderr.String() != tc.stderr {
+				t.Errorf("stdout:\n%s\nstderr:\n%s\nwant stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String(), tc.stdout, tc.stderr)
+			}
+			if want := []string{"GET /v1/forms?site=toto.com", "POST /v1/forms/f_7Hq2xK9pLm/tests"}; !slices.Equal(requests, want) {
+				t.Errorf("requests = %q, want %q", requests, want)
+			}
+		})
+	}
+}
+
+const usageEmailList = "Usage: kamakiri email list\n"
+
+// runEmailArm drives the dispatch with a key from KAMAKIRI_API_KEY against a
+// server that answers the listing with emails and records every request, so a
+// test holds what was printed, the exit code and what was sent.
+func runEmailArm(t *testing.T, args []string, emails string) (stdout, stderr string, code int, requests []string) {
+	t.Helper()
+	pinDispatchEnvironment(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		io.WriteString(w, `{"emails":[`+emails+`]}`)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("KAMAKIRI_API_KEY", "kk_live_email")
+	t.Setenv("KAMAKIRI_API_URL", server.URL)
+	t.Cleanup(func() { api.SetKeyFromEnvironment(false) })
+
+	var out, errOut bytes.Buffer
+	code = run(args, strings.NewReader(""), &out, &errOut)
+	// Close waits for the handler to finish, so reading requests below does not race.
+	server.Close()
+	return out.String(), errOut.String(), code, requests
+}
+
+// `email` alone and `email list` both list the account's addresses: a real
+// dispatch against a server that records what arrived. The key comes from
+// KAMAKIRI_API_KEY, so the login address is withheld.
+func TestEmailArmReachesTheAPI(t *testing.T) {
+	const emails = `{"address":"you@example.com","login_address":true,"state":"login_address","forms":[]},` +
+		`{"address":"info@toto.com","login_address":false,"state":"confirmed","registered_at":"2026-11-25T01:15:09Z",` +
+		`"confirmation":{"last_sent_at":"2026-11-25T01:15:10Z","link_expires_at":null,"pending":null},` +
+		`"forms":[{"id":"f_7Hq2xK9pLm","label":"toto.com/contact"}]}`
+	const want = "" +
+		"ADDRESS        STATE          USED BY\n" +
+		"login address  login address  -\n" +
+		"info@toto.com  confirmed      toto.com/contact\n"
+
+	for _, args := range [][]string{{"email"}, {"email", "list"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			stdout, stderr, code, requests := runEmailArm(t, args, emails)
+			if code != 0 || stderr != "" {
+				t.Fatalf("exited %d with stderr %q, want 0 and nothing", code, stderr)
+			}
+			if stdout != want {
+				t.Errorf("stdout:\n%s\nwant:\n%s", stdout, want)
+			}
+			if want := []string{"GET /v1/emails"}; !slices.Equal(requests, want) {
+				t.Errorf("requests = %q, want %q", requests, want)
+			}
+		})
+	}
+}
+
+// A refusal of the listing is printed on stderr with exit 1.
+func TestEmailListRefusalGoesToStderr(t *testing.T) {
+	pinDispatchEnvironment(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, `{"code":"deploy_key_refused","message":"This is a deploy key.","key":{"id":"c3e94b70-1a2d-4e5f-b6c7-8d9e0f1a2b3c","name":"github-ci"},"sites":[{"id":"s1","label":"toto.com"}]}`)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("KAMAKIRI_API_KEY", "kk_live_email")
+	t.Setenv("KAMAKIRI_API_URL", server.URL)
+	t.Cleanup(func() { api.SetKeyFromEnvironment(false) })
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"email", "list"}, strings.NewReader(""), &stdout, &stderr)
+	const want = "this is a deploy key (\"github-ci\"): it can deploy to toto.com and nothing else. Use a login key for this command\n"
+	if code != 1 || stdout.Len() != 0 || stderr.String() != want {
+		t.Errorf("exited %d, stdout %q, stderr %q; want 1, nothing and %q", code, stdout.String(), stderr.String(), want)
+	}
+}
+
+// `email list` takes no argument at all: the first one it is given is named
+// after the usage line, escaped and with a flag's value cut off, and nothing is
+// sent. A word that is not an email command is refused as unknown, with no
+// second line, and nothing is sent either.
+func TestEmailCommandLineRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		stderr string
+	}{
+		{name: "a positional", args: []string{"email", "list", "x"}, stderr: usageEmailList + "Unexpected argument: x\n"},
+		{name: "--no-wait", args: []string{"email", "list", "--no-wait"}, stderr: usageEmailList + "Unexpected argument: --no-wait\n"},
+		{name: "two arguments", args: []string{"email", "list", "a@b.org", "--all"}, stderr: usageEmailList + "Unexpected argument: a@b.org\n"},
+		{name: "an empty argument", args: []string{"email", "list", ""}, stderr: usageEmailList + "Unexpected argument: \n"},
+		{name: "a valued flag", args: []string{"email", "list", "--address=TOPSECRET"}, stderr: usageEmailList + "Unexpected argument: --address\n"},
+		{name: "an argument to escape", args: []string{"email", "list", "a\x1b[31m@b.org\n"}, stderr: usageEmailList + "Unexpected argument: a\\x1B[31m@b.org\\x0A\n"},
+		{name: "an unknown word", args: []string{"email", "bogus"}, stderr: "Unknown email command: bogus\n"},
+		{name: "an address in place of a word", args: []string{"email", "info@toto.com"}, stderr: "Unknown email command: info@toto.com\n"},
+		{name: "an unknown flag with a value", args: []string{"email", "--x=TOPSECRET"}, stderr: "Unknown email command: --x\n"},
+		{name: "an unknown word to escape", args: []string{"email", "bo\x1b[31mgus\n"}, stderr: "Unknown email command: bo\\x1B[31mgus\\x0A\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code, requests := runEmailArm(t, tc.args, "")
+			if stderr != tc.stderr {
+				t.Errorf("stderr:\n%s\nwant:\n%s", stderr, tc.stderr)
+			}
+			if code != 1 || stdout != "" {
+				t.Errorf("exited %d with stdout %q, want 1 and nothing", code, stdout)
+			}
+			if len(requests) != 0 {
+				t.Errorf("requests = %q, want none", requests)
+			}
+		})
+	}
+}
+
+// With no credential, the email package refuses before it sends anything,
+// which also pins that the arm hands both forms of the command over.
+func TestEmailWithoutACredentialGoldens(t *testing.T) {
+	const notLoggedIn = "not logged in. Run \"kamakiri login\", or set KAMAKIRI_API_KEY to an API key\n"
+	runGoldens(t, []golden{
+		{name: "bare", args: []string{"email"}, stderr: notLoggedIn, code: 1},
+		{name: "list", args: []string{"email", "list"}, stderr: notLoggedIn, code: 1},
+	})
+}
+
+const usageEmailRegister = "Usage: kamakiri email register <address> [--no-wait]\n"
+
+// `email register` takes one address and `--no-wait`. With no address, or an
+// empty one, it prints its usage line alone; any other flag, a second address
+// and a single-dash argument with no `@` are named after it, a flag's value
+// cut off; `--no-wait` given a value is refused as a switch. An address the
+// grammar refuses gets its own line. Nothing is sent for any of them.
+func TestEmailRegisterCommandLineRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		stderr string
+	}{
+		{name: "no address", args: []string{"email", "register"}, stderr: usageEmailRegister},
+		{name: "an empty address", args: []string{"email", "register", ""}, stderr: usageEmailRegister},
+		{name: "an empty address ahead of a real one", args: []string{"email", "register", "", "a@toto.com"}, stderr: usageEmailRegister},
+		{name: "an empty argument after the address", args: []string{"email", "register", "a@toto.com", ""}, stderr: usageEmailRegister + "Unexpected argument: \n"},
+		{name: "an empty address behind --no-wait", args: []string{"email", "register", "--no-wait", ""}, stderr: usageEmailRegister},
+		{name: "--no-wait alone", args: []string{"email", "register", "--no-wait"}, stderr: usageEmailRegister},
+		{name: "two addresses", args: []string{"email", "register", "a@toto.com", "b@toto.com"}, stderr: usageEmailRegister + "Unexpected argument: b@toto.com\n"},
+		{name: "an unknown flag", args: []string{"email", "register", "a@toto.com", "--all"}, stderr: usageEmailRegister + "Unexpected argument: --all\n"},
+		{name: "a valued flag holding an @", args: []string{"email", "register", "--x=y@z.org"}, stderr: usageEmailRegister + "Unexpected argument: --x\n"},
+		{name: "a double-dash address", args: []string{"email", "register", "--a@toto.com"}, stderr: usageEmailRegister + "Unexpected argument: --a@toto.com\n"},
+		{name: "a single-dash flag", args: []string{"email", "register", "a@toto.com", "-x"}, stderr: usageEmailRegister + "Unexpected argument: -x\n"},
+		{name: "--no-wait with a value", args: []string{"email", "register", "a@toto.com", "--no-wait=x"}, stderr: "Error: --no-wait takes no value\n"},
+		{name: "a second address to escape", args: []string{"email", "register", "a@toto.com", "b\x1b[31m@toto.com\n"}, stderr: usageEmailRegister + "Unexpected argument: b\\x1B[31m@toto.com\\x0A\n"},
+		{name: "an address the grammar refuses", args: []string{"email", "register", "info@toto"}, stderr: "info@toto is not an email address\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code, requests := runEmailArm(t, tc.args, "")
+			if stderr != tc.stderr {
+				t.Errorf("stderr:\n%s\nwant:\n%s", stderr, tc.stderr)
+			}
+			if code != 1 || stdout != "" {
+				t.Errorf("exited %d with stdout %q, want 1 and nothing", code, stdout)
+			}
+			if len(requests) != 0 {
+				t.Errorf("requests = %q, want none", requests)
+			}
+		})
+	}
+}
+
+// runEmailRegisterArm drives the dispatch with a key from KAMAKIRI_API_KEY
+// against a server that answers every request with status and body, and
+// records each request with its body.
+func runEmailRegisterArm(t *testing.T, args []string, status int, body string) (stdout, stderr string, code int, requests []string) {
+	t.Helper()
+	pinDispatchEnvironment(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent, _ := io.ReadAll(r.Body)
+		requests = append(requests, r.Method+" "+r.URL.RequestURI()+" "+string(sent))
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("KAMAKIRI_API_KEY", "kk_live_email")
+	t.Setenv("KAMAKIRI_API_URL", server.URL)
+	t.Cleanup(func() { api.SetKeyFromEnvironment(false) })
+
+	var out, errOut bytes.Buffer
+	code = run(args, strings.NewReader(""), &out, &errOut)
+	server.Close()
+	return out.String(), errOut.String(), code, requests
+}
+
+// The register arm reaches the API with the address lowered, a single-dash
+// argument holding an `@` taken as the address, and `--no-wait` in any
+// position. Its stdout is not a terminal, so it returns after the closing line
+// with exit 0, and a refusal goes to stderr with exit 1.
+func TestEmailRegisterArmReachesTheAPI(t *testing.T) {
+	const registered = `{"email":{"address":"%s","login_address":false,"state":"waiting","registered_at":"2026-11-25T01:15:09Z",` +
+		`"confirmation":{"last_sent_at":null,"link_expires_at":null,"pending":"sending"},"forms":[]},"registered":true,"confirmation":"sending"}`
+	lines := func(address string) string {
+		return "✓ registered: " + address + "\n" +
+			"We are sending a confirmation link to " + address + ", from Kamakiri, with the subject\n" +
+			"\"Confirm mail from Kamakiri forms / Kamakiri のフォームからのメール受信の確認\".\n" +
+			"If it does not arrive, ask the owner of " + address + " to look in spam.\n" +
+			"Run `kamakiri email register " + address + "` again, or `kamakiri email list`, to see when it confirms.\n"
+	}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		address string
+	}{
+		{"an address in capitals", []string{"email", "register", "Info@Toto.com"}, "info@toto.com"},
+		{"an address starting with a dash", []string{"email", "register", "-a@toto.com"}, "-a@toto.com"},
+		{"--no-wait first", []string{"email", "register", "--no-wait", "info@toto.com"}, "info@toto.com"},
+		{"--no-wait last", []string{"email", "register", "info@toto.com", "--no-wait"}, "info@toto.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code, requests := runEmailRegisterArm(t, tc.args, http.StatusOK, fmt.Sprintf(registered, tc.address))
+			if code != 0 || stderr != "" {
+				t.Fatalf("exited %d with stderr %q, want 0 and nothing", code, stderr)
+			}
+			if want := lines(tc.address); stdout != want {
+				t.Errorf("stdout:\n%s\nwant:\n%s", stdout, want)
+			}
+			if want := []string{`POST /v1/emails {"address":"` + tc.address + `"}`}; !slices.Equal(requests, want) {
+				t.Errorf("requests = %q, want %q", requests, want)
+			}
+		})
+	}
+
+	t.Run("a refusal", func(t *testing.T) {
+		stdout, stderr, code, requests := runEmailRegisterArm(t, []string{"email", "register", "Old@Toto.com"}, http.StatusConflict,
+			`{"code":"email_declined","message":"old@toto.com declined."}`)
+		const want = "old@toto.com declined the confirmation link in a mail we sent, so this account's forms will not mail it. Use another address.\n"
+		if code != 1 || stdout != "" || stderr != want {
+			t.Errorf("exited %d, stdout %q, stderr %q; want 1, nothing and %q", code, stdout, stderr, want)
+		}
+		if len(requests) != 1 {
+			t.Errorf("requests = %q, want one", requests)
+		}
+	})
+}
+
+func TestEmailRegisterWithoutACredential(t *testing.T) {
+	runGoldens(t, []golden{{
+		name:   "register",
+		args:   []string{"email", "register", "info@toto.com"},
+		stderr: "not logged in. Run \"kamakiri login\", or set KAMAKIRI_API_KEY to an API key\n",
+		code:   1,
+	}})
 }

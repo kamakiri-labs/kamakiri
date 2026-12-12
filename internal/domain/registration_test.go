@@ -551,3 +551,37 @@ func TestRegisterWatchFetchFailureLine(t *testing.T) {
 		t.Errorf("registerWatch output = %q, want it to carry %q", out.String(), want)
 	}
 }
+
+// On a terminal the registration watch redraws its waiting frame in place: each
+// frame is rewound by the lines it drew, and the verified lines that follow are
+// written once and never rewound.
+func TestRegisterWatchRewindsEachFrameByItsLinesAndKeepsTheVerifiedLines(t *testing.T) {
+	var out bytes.Buffer
+	var frame1, drawn2 string
+	polls := 0
+	client := &mockClient{listRegistrationsFn: func() (*api.RegistrationList, error) {
+		polls++
+		switch polls {
+		case 1:
+			return awaitingFrame("example.com"), nil
+		case 2:
+			frame1 = out.String()
+			return awaitingFrame("example.com"), nil
+		}
+		drawn2 = out.String()
+		return verifiedFrame("example.com"), nil
+	}}
+	err := registerWatch(client, "example.com", "_kamakiri-verify.example.com", &out, watchOpts{
+		pollSchedule: func(time.Duration) time.Duration { return 0 },
+		now:          time.Now,
+		isTTY:        true,
+		ctx:          context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("registerWatch error = %v, want nil", err)
+	}
+	assertTwoFramesThenMilestone(t, out.String(), frame1, drawn2)
+	if !strings.Contains(out.String(), i18n.Tf("domain.reg_verified", "example.com")) {
+		t.Errorf("output = %q, want the verified line kept", out.String())
+	}
+}

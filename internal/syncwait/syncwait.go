@@ -10,6 +10,13 @@
 // of transient failures, or when it refuses this CLI version, and
 // ErrInterrupted after a Ctrl-C. A command's `--no-wait` is the only way to
 // return before any of those.
+//
+// A late-line row's text is fixed for the wait, or read afresh each time a
+// token is drawn through Options.TickTextFunc, so a wait whose meaning
+// changes while it runs keeps one row and one elapsed token rather than
+// restarting. That func is called on Poll's own goroutine once a step has
+// answered, which is what lets a step hand it a new text through a plain
+// variable.
 package syncwait
 
 import (
@@ -58,10 +65,10 @@ type client interface {
 // The row has two modes. With Prefix set the wait runs in open-line mode: the
 // prefix goes on screen at once with no newline and the row is left open on
 // every return but an interrupt, so the caller appends its own terminator. With
-// Prefix empty and TickText set it runs in late-line mode: nothing is printed
-// until the token is due. On a terminal the row is erased again before the wait
-// returns; off one each token is a finished line of its own. Either way the
-// caller's result line lands on a clean row.
+// Prefix empty and TickText or TickTextFunc set it runs in late-line mode:
+// nothing is printed until the token is due. On a terminal the row is erased
+// again before the wait returns; off one each token is a finished line of its
+// own. Either way the caller's result line lands on a clean row.
 type Options struct {
 	Out io.Writer
 
@@ -75,6 +82,16 @@ type Options struct {
 
 	// TickText is the late-line row's text, which the elapsed token follows.
 	TickText string
+
+	// TickTextFunc, when set, gives the late-line row's text each time a token
+	// is drawn, in place of TickText, for a wait whose row changes while it
+	// runs: on a terminal a changed text is rewritten in place at the next
+	// poll, and off one each token line carries the text current when it is
+	// drawn. It is called only on Poll's own goroutine and only after a step's
+	// answer has been received, so a step may set what it returns through a
+	// plain variable written before the step answers. It is ignored in
+	// open-line mode.
+	TickTextFunc func() string
 
 	// StopLine is printed after an interrupt. A caller with stop copy of its own
 	// to render leaves it empty; SharedStopLine is what most commands pass.
@@ -338,6 +355,7 @@ type row struct {
 	trimmed  string // the prefix without its trailing whitespace
 	held     string // that whitespace, restored when the row closes off a terminal with no token drawn
 	tickText string // late-line mode's text, read when prefix is empty
+	textFunc func() string
 	opened   bool
 	ticked   bool
 	lastTick time.Duration
@@ -359,7 +377,16 @@ func newRow(opts Options) *row {
 		trimmed:  trimmed,
 		held:     opts.Prefix[len(trimmed):],
 		tickText: opts.TickText,
+		textFunc: opts.TickTextFunc,
 	}
+}
+
+// lateText is the late-line row's text for the token being drawn.
+func (r *row) lateText() string {
+	if r.textFunc != nil {
+		return r.textFunc()
+	}
+	return r.tickText
 }
 
 // start puts an open-line row on screen. A late-line row shows nothing yet.
@@ -405,9 +432,9 @@ func (r *row) tick(elapsed time.Duration) {
 		}
 		fmt.Fprintln(r.out, line)
 	case r.tty:
-		streamui.RewriteRow(r.out, r.tickText+suffix)
+		streamui.RewriteRow(r.out, r.lateText()+suffix)
 	default:
-		fmt.Fprintln(r.out, r.tickText+suffix)
+		fmt.Fprintln(r.out, r.lateText()+suffix)
 	}
 	r.opened = true
 	r.ticked = true
@@ -418,7 +445,7 @@ func (r *row) tick(elapsed time.Duration) {
 // prefix nor a tick text there is no row to draw on, so nothing is ever due and
 // no stray token lands in the middle of whatever the caller printed.
 func (r *row) due(elapsed time.Duration) bool {
-	if r.prefix == "" && r.tickText == "" {
+	if r.prefix == "" && r.tickText == "" && r.textFunc == nil {
 		return false
 	}
 	if r.tty {

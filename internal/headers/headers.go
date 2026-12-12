@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
+	"github.com/kamakiri-labs/kamakiri/internal/reservedpath"
 )
 
 // The caps match the server's. The 100-block ceiling is Cloudflare's documented
@@ -315,6 +316,9 @@ func validatePath(path string) error {
 		if strings.Contains(path, c) {
 			return errors.New(i18n.T("headers.err_path_forbidden_characters"))
 		}
+	}
+	if reservedpath.Names(path) {
+		return errors.New(i18n.T("headers.err_path_reserved"))
 	}
 	return nil
 }

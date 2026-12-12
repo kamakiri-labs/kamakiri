@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,8 +48,10 @@ type mockClient struct {
 	cdnStatusFn     func(siteID string) (*api.CDNStatusResponse, error)
 	recheckDomainFn func(siteID, domain string) (*api.Domain, error)
 	currentKeyFn    func() (*api.Key, error)
+	siteFormsFn     func(siteID string, change int64) (*api.FormList, error)
 
 	currentKeyCalls int
+	siteFormsCalls  []string
 }
 
 // The key CurrentKey describes when a test does not stub it, and the row the
@@ -74,6 +77,17 @@ func (m *mockClient) CurrentKey() (*api.Key, error) {
 		return m.currentKeyFn()
 	}
 	return &api.Key{ID: testKeyID, Name: testKeyName, Kind: "login", Current: true}, nil
+}
+
+// SiteForms answers a listing with no form and no count of unknown names
+// unless a test says otherwise, so a page that does not test the forms prints
+// no Forms block.
+func (m *mockClient) SiteForms(siteID string, change int64) (*api.FormList, error) {
+	m.siteFormsCalls = append(m.siteFormsCalls, fmt.Sprintf("%s %d", siteID, change))
+	if m.siteFormsFn != nil {
+		return m.siteFormsFn(siteID, change)
+	}
+	return &api.FormList{}, nil
 }
 
 func (m *mockClient) RecheckDomain(siteID, domain string) (*api.Domain, error) {
@@ -3798,6 +3812,47 @@ Status:       ✗ stuck (status="active" status_observed="soft_deleted", please 
 				}
 			},
 		},
+		{
+			name: "the site's forms",
+			want: `Version:      v1.2.3
+Credentials:  <CONFIG>/kamakiri/credentials.json
+Logged in:    user@example.com
+Key:          laptop (login, 5a1d7c93-2e8f-4b6a-8d01-7c4e9f3b2a65)
+API server:   https://api.example.test/cloud
+Subdomain:    my-site.kamakiri-pages.jp
+Domain:       toto.com
+CDN:          none
+⧗ still going live
+
+Per-domain status:
+  toto.com  canonical  ✓ live  
+` + contractFormsBlock,
+			setup: func(t *testing.T) SiteClient {
+				linkedSite(t, "user@example.com")
+				return formsPageClient(nil)
+			},
+		},
+		{
+			name: "a deploy key's page with the site's forms",
+			want: `Version:      v1.2.3
+Credentials:  <CONFIG>/kamakiri/credentials.json
+Logged in:    user@example.com
+Key:          github-actions (deploy, 3f2a9c1e-6b4d-4f0a-9c3e-2d7b5a8e1f40)
+Sites:        example.com, docs.kamakiri-pages.jp
+API server:   https://api.example.test/cloud
+Subdomain:    my-site.kamakiri-pages.jp
+Domain:       toto.com
+CDN:          none
+⧗ still going live
+
+Per-domain status:
+  toto.com  canonical  ✓ live  
+` + contractFormsBlock,
+			setup: func(t *testing.T) SiteClient {
+				linkedSite(t, "user@example.com")
+				return formsPageClient(deployKey())
+			},
+		},
 	}
 }
 
@@ -3827,6 +3882,7 @@ func TestStatusPagesRenderToTheirGoldens(t *testing.T) {
 					t.Fatalf("line %d differs:\n got: %q\nwant: %q\n\nwhole page:\n%s", i+1, g, w, got)
 				}
 			}
+			t.Fatalf("pages differ:\n got: %q\nwant: %q", got, tc.want)
 		})
 	}
 }
@@ -3920,5 +3976,371 @@ func TestEveryRenderedLabelIsOneTheColumnIsSizedFor(t *testing.T) {
 	})
 	if calls == 0 {
 		t.Fatal("found no label() call in status.go, so nothing here was checked")
+	}
+}
+
+// contractFormsBlock is the Forms block of the `kamakiri status` page, with
+// the empty line the page puts before it, as contractSiteForms renders.
+const contractFormsBlock = `
+Forms:
+  toto.com/contact      info@toto.com  declined      3 stored
+    info@toto.com declined, so posts are stored but not mailed. Name another address in to= and deploy.
+  toto.com/newsletter   login address  ready         12 stored
+  toto.com/old-contact  info@toto.com  not declared  2 stored
+    This form is no longer declared by the live deploy of toto.com, so posts to it are refused. Its stored submissions are kept until they are 14 days old.
+  Refused posts to these forms, last 14 days: 6. Run ` + "`kamakiri forms show <form>`" + ` with a login key for the reasons.
+  2 posts to toto.com in the last 14 days named no form of the site (/_kamakiri/forms/<name>). Check the action of your pages' forms.
+`
+
+// formsSite is the site the forms tests list, labelled as the server labels it.
+var formsSite = api.LabeledSite{ID: "site123", Label: "toto.com"}
+
+// siteForm builds a ready form of formsSite that mails the login address and
+// holds nothing, for a test to change what it is about.
+func siteForm(id, name string) api.Form {
+	return api.Form{
+		ID:       id,
+		Name:     name,
+		Label:    "toto.com/" + name,
+		Site:     formsSite,
+		Path:     "/_kamakiri/forms/" + name,
+		Declared: true,
+		State:    "ready",
+		To:       api.FormTo{LoginAddress: true, State: "login_address"},
+		Hosts:    []string{"toto.com"},
+		Refused:  api.FormRefused{ByReason: map[string]int{}},
+	}
+}
+
+// contractSiteForms is the listing behind contractFormsBlock: three forms
+// in the server's order, six refused posts between two of them, and two posts
+// to names the site has no form for.
+func contractSiteForms() *api.FormList {
+	contact := siteForm("f_7Hq2xK9pLm", "contact")
+	contact.State = "declined"
+	contact.To = api.FormTo{Address: "info@toto.com", State: "declined"}
+	contact.Stored.Total = 3
+	contact.Refused = api.FormRefused{Total: 4, ByReason: map[string]int{"foreign_origin": 4}}
+
+	newsletter := siteForm("f_3Wd8nB5kQs", "newsletter")
+	newsletter.Stored.Total = 12
+
+	old := siteForm("f_9Pm4wQ2zRt", "old-contact")
+	old.Declared, old.State, old.Hosts = false, "not_declared", []string{}
+	old.To = api.FormTo{Address: "info@toto.com", State: "confirmed"}
+	old.Stored.Total = 2
+	old.Refused = api.FormRefused{Total: 2, ByReason: map[string]int{"not_declared": 2}}
+
+	site := formsSite
+	return &api.FormList{
+		Forms:        []api.Form{contact, newsletter, old},
+		Site:         &site,
+		UnknownNames: &api.FormRefused{Total: 2, ByReason: map[string]int{"contact-us": 2}},
+	}
+}
+
+// formsPageClient serves a site on toto.com whose deploy is still going live,
+// with the forms of contractSiteForms. A nil key is described as the default
+// login key.
+func formsPageClient(key *api.Key) *mockClient {
+	client := &mockClient{
+		getSiteFn: func(id string) (*api.Site, error) {
+			return &api.Site{
+				ID:               id,
+				Subdomain:        "my-site",
+				SubdomainEnabled: true,
+				Freshness: &api.Freshness{
+					State: "pending",
+					Axes:  api.FreshnessAxes{Origin: "pending", Edge: "flushed", Cdn: "flushed"},
+				},
+			}, nil
+		},
+		listDomainsFn: func(string) (*api.DomainList, error) {
+			return &api.DomainList{Domains: []api.Domain{
+				{Domain: "toto.com", Role: "canonical", State: "serving", CdnState: "off"},
+			}}, nil
+		},
+		siteFormsFn: func(string, int64) (*api.FormList, error) { return contractSiteForms(), nil },
+	}
+	if key != nil {
+		client.currentKeyFn = func() (*api.Key, error) { return key, nil }
+	}
+	return client
+}
+
+// formsPageHead is the page a site with no domain prints before its Forms
+// block, when the site is read by formsListClient.
+const formsPageHead = `Version:      v1.2.3
+Credentials:  <CONFIG>/kamakiri/credentials.json
+Logged in:    user@example.com
+Key:          laptop (login, 5a1d7c93-2e8f-4b6a-8d01-7c4e9f3b2a65)
+API server:   https://api.example.test/cloud
+Subdomain:    my-site.kamakiri-pages.jp
+Domain:       (none)
+CDN:          none
+`
+
+// formsListClient serves a site with no domain whose forms read answers list.
+func formsListClient(list *api.FormList) *mockClient {
+	return &mockClient{
+		getSiteFn: func(id string) (*api.Site, error) {
+			return &api.Site{ID: id, Subdomain: "my-site", SubdomainEnabled: true}, nil
+		},
+		siteFormsFn: func(string, int64) (*api.FormList, error) { return list, nil },
+	}
+}
+
+// assertPage compares a whole page, naming the first line that differs.
+func assertPage(t *testing.T, got, want string) {
+	t.Helper()
+	if got == want {
+		return
+	}
+	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
+	for i := 0; i < len(gotLines) || i < len(wantLines); i++ {
+		g, w := "", ""
+		if i < len(gotLines) {
+			g = gotLines[i]
+		}
+		if i < len(wantLines) {
+			w = wantLines[i]
+		}
+		if g != w {
+			t.Fatalf("line %d differs:\n got: %q\nwant: %q\n\nwhole page:\n%s", i+1, g, w, got)
+		}
+	}
+	t.Fatalf("pages differ:\n got: %q\nwant: %q", got, want)
+}
+
+// What the Forms block holds, and when it is left out, for one listing at a
+// time. Each page is compared whole, so a block that is not printed is shown
+// to leave the page as it was.
+func TestStatusFormsBlock(t *testing.T) {
+	unknownNames := func(total int) *api.FormRefused {
+		return &api.FormRefused{Total: total, ByReason: map[string]int{"contact-us": total}}
+	}
+	withSite := func(list *api.FormList) *api.FormList {
+		site := formsSite
+		list.Site = &site
+		return list
+	}
+
+	refusedOnce := siteForm("f_3Wd8nB5kQs", "newsletter")
+	refusedOnce.Stored.Total = 1
+	refusedOnce.Refused = api.FormRefused{Total: 1, ByReason: map[string]int{"foreign_origin": 1}}
+
+	unknownState := siteForm("f_3Wd8nB5kQs", "newsletter")
+	unknownState.State = "frozen\x1b[2J"
+
+	waiting := siteForm("f_7Hq2xK9pLm", "contact")
+	waiting.State = "waiting"
+	waiting.To = api.FormTo{Address: "info@toto.com", State: "waiting"}
+
+	hostile := siteForm("f_7Hq2xK9pLm", "con\x1b]0;x\x07tact")
+	hostile.State = "declined"
+	hostile.To = api.FormTo{Address: "in\x1b[31mfo@toto.com\n", State: "declined"}
+	hostileSite := api.LabeledSite{ID: "site123", Label: "to\u202eto.com\x1b[2J"}
+
+	for _, tc := range []struct {
+		name  string
+		list  *api.FormList
+		block string
+	}{
+		{
+			name: "no forms and no unknown names",
+			list: withSite(&api.FormList{Forms: []api.Form{}, UnknownNames: unknownNames(0)}),
+		},
+		{
+			name: "no forms and no count of unknown names",
+			list: withSite(&api.FormList{}),
+		},
+		{
+			name: "unknown names alone",
+			list: withSite(&api.FormList{UnknownNames: unknownNames(2)}),
+			block: `
+Forms:
+  2 posts to toto.com in the last 14 days named no form of the site (/_kamakiri/forms/<name>). Check the action of your pages' forms.
+`,
+		},
+		{
+			name: "one post to an unknown name",
+			list: withSite(&api.FormList{UnknownNames: unknownNames(1)}),
+			block: `
+Forms:
+  1 post to toto.com in the last 14 days named no form of the site (/_kamakiri/forms/<name>). Check the action of your pages' forms.
+`,
+		},
+		{
+			name: "unknown names on a site the answer does not label",
+			list: &api.FormList{UnknownNames: unknownNames(3)},
+			block: `
+Forms:
+  3 posts to site123 in the last 14 days named no form of the site (/_kamakiri/forms/<name>). Check the action of your pages' forms.
+`,
+		},
+		{
+			name: "a ready form that refused nothing",
+			list: withSite(&api.FormList{Forms: []api.Form{siteForm("f_3Wd8nB5kQs", "newsletter")}, UnknownNames: unknownNames(0)}),
+			block: `
+Forms:
+  toto.com/newsletter  login address  ready  0 stored
+`,
+		},
+		{
+			name: "one form alone refused one post",
+			list: withSite(&api.FormList{Forms: []api.Form{siteForm("f_7Hq2xK9pLm", "contact"), refusedOnce}}),
+			block: `
+Forms:
+  toto.com/contact     login address  ready  0 stored
+  toto.com/newsletter  login address  ready  1 stored
+  Refused posts to these forms, last 14 days: 1. Run ` + "`kamakiri forms show <form>`" + ` with a login key for the reasons.
+`,
+		},
+		{
+			name: "a waiting form and a state this CLI does not know",
+			list: withSite(&api.FormList{Forms: []api.Form{waiting, unknownState}}),
+			block: `
+Forms:
+  toto.com/contact     info@toto.com  waiting for confirmation  0 stored
+    info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run ` + "`kamakiri email register info@toto.com`" + ` to follow it.
+  toto.com/newsletter  login address  frozen\x1B[2J             0 stored
+`,
+		},
+		{
+			name: "terminal escapes in a label, an address and the site's label",
+			list: &api.FormList{Forms: []api.Form{hostile}, Site: &hostileSite, UnknownNames: unknownNames(2)},
+			block: `
+Forms:
+  toto.com/con\x1B]0;x\x07tact  in\x1B[31mfo@toto.com\x0A  declined  0 stored
+    in\x1B[31mfo@toto.com\x0A declined, so posts are stored but not mailed. Name another address in to= and deploy.
+  2 posts to to\xE2\x80\xAEto.com\x1B[2J in the last 14 days named no form of the site (/_kamakiri/forms/<name>). Check the action of your pages' forms.
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			linkedSite(t, "user@example.com")
+			client := formsListClient(tc.list)
+			drift, err := Run(&bytes.Buffer{}, "v1.2.3", "https://api.example.test/cloud", client, false)
+			if drift || err != nil {
+				t.Fatalf("Run() = %v, %v, want false, nil: a form that is not ready changes no exit code", drift, err)
+			}
+			assertPage(t, renderPage(t, client), formsPageHead+tc.block)
+		})
+	}
+}
+
+// The forms are read once a run, for the linked site, asking for no change.
+func TestStatusReadsTheSiteFormsOnce(t *testing.T) {
+	linkedSite(t, "user@example.com")
+	client := formsPageClient(nil)
+	if _, err := Run(&bytes.Buffer{}, "v1.2.3", "https://api.example.test/cloud", client, false); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if want := []string{"site123 0"}; !slices.Equal(client.siteFormsCalls, want) {
+		t.Errorf("SiteForms calls = %q, want %q", client.siteFormsCalls, want)
+	}
+}
+
+// A failed forms read is a read status cannot vouch for: the page keeps what
+// it printed up to the per-domain block, prints no Forms block, and returns
+// the failure as the forms commands word it. A drift block on the same page
+// is returned beside it.
+func TestStatusFailedFormsRead(t *testing.T) {
+	refusal := &api.ErrorResponse{Code: "something_new", Message: "bad\x1b[2J\nanswer"}
+	decodeErr := fmt.Errorf("parse response: %w", errors.New("json: cannot unmarshal string into Go struct field FormList.unknown_names.by_reason.\x1b[2J of type int"))
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "a refusal", err: refusal, want: `bad\x1B[2J\x0Aanswer`},
+		{name: "a refusal the API errors reword", err: &api.ErrorResponse{Code: "site_not_found", Message: "No such site."}, want: `site not found. Run "kamakiri init"`},
+		{name: "an answer that does not decode", err: decodeErr, want: `parse response: json: cannot unmarshal string into Go struct field FormList.unknown_names.by_reason.\x1B[2J of type int`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			linkedSite(t, "user@example.com")
+			client := formsPageClient(nil)
+			client.siteFormsFn = func(string, int64) (*api.FormList, error) { return nil, tc.err }
+
+			var buf bytes.Buffer
+			drift, err := Run(&buf, "v1.2.3", "https://api.example.test/cloud", client, false)
+			if drift || err == nil || err.Error() != tc.want {
+				t.Fatalf("Run() = %v, %v, want false, %q", drift, err, tc.want)
+			}
+			want := strings.TrimSuffix(pageCaseWant(t, "the site's forms"), contractFormsBlock)
+			assertPage(t, renderPage(t, client), want)
+		})
+	}
+
+	t.Run("beside a drift block", func(t *testing.T) {
+		linkedSite(t, "user@example.com")
+		client := pageCaseClient(t, "apex A records drifted").(*mockClient)
+		client.siteFormsFn = func(string, int64) (*api.FormList, error) { return nil, refusal }
+
+		var buf bytes.Buffer
+		drift, err := Run(&buf, "v1.2.3", "https://api.example.test/cloud", client, false)
+		if !drift || err == nil || err.Error() != `bad\x1B[2J\x0Aanswer` {
+			t.Fatalf("Run() = %v, %v, want true and the refusal", drift, err)
+		}
+		assertPage(t, renderPage(t, client), pageCaseWant(t, "apex A records drifted"))
+	})
+}
+
+// pageCaseWant is the golden of the named page case.
+func pageCaseWant(t *testing.T, name string) string {
+	t.Helper()
+	for _, tc := range pageCases() {
+		if tc.name == name {
+			return tc.want
+		}
+	}
+	t.Fatalf("no page case named %q", name)
+	return ""
+}
+
+// pageCaseClient runs the named page case's setup and returns its client.
+func pageCaseClient(t *testing.T, name string) SiteClient {
+	t.Helper()
+	for _, tc := range pageCases() {
+		if tc.name == name {
+			return tc.setup(t)
+		}
+	}
+	t.Fatalf("no page case named %q", name)
+	return nil
+}
+
+// A site that is tearing down keeps the drift its per-domain rows report: the
+// gate that skips the forms read does not drop the exit signal.
+func TestStatusTearingDownSiteKeepsItsDomainDrift(t *testing.T) {
+	client := pageCaseClient(t, "teardown in flight").(*mockClient)
+	drifted := pageCaseClient(t, "apex A records drifted").(*mockClient)
+	client.listDomainsFn = drifted.listDomainsFn
+	client.cdnStatusFn = drifted.cdnStatusFn
+	client.siteFormsFn = func(string, int64) (*api.FormList, error) { return contractSiteForms(), nil }
+
+	drift, err := Run(&bytes.Buffer{}, "v1.2.3", "https://api.example.test/cloud", client, false)
+	if err != nil || !drift {
+		t.Fatalf("Run() = %v, %v, want true and no error", drift, err)
+	}
+	if len(client.siteFormsCalls) != 0 {
+		t.Errorf("SiteForms calls = %q, want none", client.siteFormsCalls)
+	}
+}
+
+// No stage of a teardown the server has accepted reads the forms, the one
+// that renders on to the per-domain rows included: the gate is the desired
+// status, not the branch that printed the teardown line.
+func TestStatusReadsNoFormsOnceTeardownIsAccepted(t *testing.T) {
+	for _, name := range []string{"teardown queued", "teardown in flight", "torn down"} {
+		t.Run(name, func(t *testing.T) {
+			client := pageCaseClient(t, name).(*mockClient)
+			client.siteFormsFn = func(string, int64) (*api.FormList, error) { return contractSiteForms(), nil }
+			assertPage(t, renderPage(t, client), pageCaseWant(t, name))
+			if len(client.siteFormsCalls) != 0 {
+				t.Errorf("SiteForms calls = %q, want none", client.siteFormsCalls)
+			}
+		})
 	}
 }

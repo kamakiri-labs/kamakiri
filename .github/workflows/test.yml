@@ -44,7 +44,7 @@ jobs:
       # tag, which compiles them in: the tests for the hooks themselves, in the
       # only packages that read them, and vet over the whole tree.
       - name: Test with the testhooks tag
-        run: go test -race -timeout 120s -tags testhooks ./internal/cdn/ ./internal/freshness/ ./internal/testhooks/
+        run: go test -race -timeout 120s -tags testhooks ./internal/cdn/ ./internal/forms/ ./internal/freshness/ ./internal/testhooks/
 
       - name: Vet with the testhooks tag
         run: go vet -tags testhooks ./...

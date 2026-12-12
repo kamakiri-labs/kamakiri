@@ -42,6 +42,7 @@ func TestParseAccepted(t *testing.T) {
 		{"empty", ""},
 		{"Na:me parses as name Na", "/a\n  Na:me: v"},
 		{"a literal mid-segment colon in a path", "/a:b\n  X: y"},
+		{"the reserved name in a deeper path", "/a/_kamakiri\n  X: y"},
 	}
 
 	for _, tt := range tests {
@@ -138,6 +139,18 @@ func TestParseRejectionsRenderTheWholeLine(t *testing.T) {
 			`_headers line 2: header name "Bad Name" is not a valid token`},
 		{"directive with neither colon nor bang", "/a\n  no-colon-here",
 			`_headers line 2: expected "Name: value" or "! Name"`},
+		{"a reserved path", "/_kamakiri/x\n  X: y",
+			"_headers line 1: /_kamakiri/ is reserved"},
+		{"a reserved wildcard", "/_kamakiri/*\n  X: y",
+			"_headers line 1: /_kamakiri/ is reserved"},
+		{"a reserved path with an encoded underscore", "/%5Fkamakiri\n  X: y",
+			"_headers line 1: /_kamakiri/ is reserved"},
+		{"a reserved path holding a forbidden character", "/_kamakiri/{x}\n  X: y",
+			"_headers line 1: path contains forbidden characters"},
+		{"a reserved path whose wildcard is away from the end", "/_kamakiri/a*b\n  X: y",
+			"_headers line 1: path may use * only as a single trailing wildcard"},
+		{"an empty block closed by a reserved block", "/a\n/_kamakiri/x\n  X: y",
+			"_headers line 2: /_kamakiri/ is reserved"},
 	}
 
 	for _, tt := range tests {
@@ -150,6 +163,21 @@ func TestParseRejectionsRenderTheWholeLine(t *testing.T) {
 				t.Errorf("Parse(%q) error =\n  %q\nwant:\n  %q", tt.content, err.Error(), tt.want)
 			}
 		})
+	}
+}
+
+// The Japanese catalog carries its own copy of the frame and the message, so
+// one rejection is pinned in it whole.
+func TestParseReservedBlockInJapanese(t *testing.T) {
+	i18n.Load("ja")
+	t.Cleanup(func() { i18n.Load("en") })
+
+	_, err := Parse([]byte("# a comment\n/_kamakiri/x\n  X: y"))
+	if err == nil {
+		t.Fatal("Parse(reserved block) = nil, want error")
+	}
+	if want := "_headers 2行目: /_kamakiri/ は予約されています"; err.Error() != want {
+		t.Errorf("Parse(reserved block) error =\n  %q\nwant:\n  %q", err.Error(), want)
 	}
 }
 

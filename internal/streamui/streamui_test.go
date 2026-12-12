@@ -3,6 +3,7 @@ package streamui
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,172 @@ func TestRendererFirstTransientDoesNotRewind(t *testing.T) {
 	r.Transient("  first")
 	if got := buf.String(); got != "  first\n" {
 		t.Fatalf("first transient should not rewind: %q", got)
+	}
+}
+
+// A line's rows follow the terminal's own wrap: a rune moves whole to the next
+// row when it does not fit in the columns left, a line that ends exactly at the
+// last column takes no extra row, and an unknown width counts one row.
+func TestRows(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		line  string
+		width int
+		want  int
+	}{
+		{name: "empty line", line: "", width: 80, want: 1},
+		{name: "short ascii line", line: "waiting for the cache", width: 80, want: 1},
+		{name: "exactly the width", line: strings.Repeat("a", 80), width: 80, want: 1},
+		{name: "one column past the width", line: strings.Repeat("a", 81), width: 80, want: 2},
+		{name: "two and a half widths", line: strings.Repeat("a", 200), width: 80, want: 3},
+		{name: "wide runes fill the width exactly", line: "確認待ちです", width: 12, want: 1},
+		{name: "wide runes one past the width", line: "確認待ちです。", width: 12, want: 2},
+		{name: "wide rune straddling the last column moves whole", line: "abcd日e", width: 5, want: 2},
+		{name: "two wide runes on three columns", line: "日本", width: 3, want: 2},
+		{name: "every wide rune wraps on three columns", line: "日本語", width: 3, want: 3},
+		{name: "combining mark at the wrap point takes no column", line: "abcé", width: 4, want: 1},
+		{name: "rune after a combining mark at the wrap point wraps", line: "abcéf", width: 4, want: 2},
+		{name: "rune wider than the terminal on an empty row", line: "日", width: 1, want: 1},
+		{name: "combining mark after a rune wider than the terminal stays on its row", line: "日́", width: 1, want: 1},
+		{name: "width zero is unknown", line: strings.Repeat("a", 200), width: 0, want: 1},
+		{name: "negative width is unknown", line: strings.Repeat("a", 200), width: -1, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Rows(tc.line, tc.width); got != tc.want {
+				t.Fatalf("Rows(%q, %d) = %d, want %d", tc.line, tc.width, got, tc.want)
+			}
+		})
+	}
+}
+
+// fixedWidth answers w as the terminal's columns, standing in for the read of
+// the writer's window.
+func fixedWidth(w int) func() int {
+	return func() int { return w }
+}
+
+// A rewind climbs the terminal rows the transient block occupies, not its
+// lines, so a wrapped line leaves none of its tail behind.
+func TestRendererRewindsByRows(t *testing.T) {
+	short := strings.Repeat("s", 10)
+	long := strings.Repeat("l", 150)
+	for _, tc := range []struct {
+		name  string
+		width int
+		lines []string
+		want  string
+	}{
+		{
+			name:  "a wrapped line rewinds both its rows",
+			width: 80,
+			lines: []string{long},
+			want:  long + "\n" + rewind(2) + "next\n",
+		},
+		{
+			name:  "a block sums the rows of its lines",
+			width: 80,
+			lines: []string{short, long},
+			want:  short + "\n" + long + "\n" + rewind(3) + "next\n",
+		},
+		{
+			name:  "an unknown width counts one row per line",
+			width: 0,
+			lines: []string{short, long},
+			want:  short + "\n" + long + "\n" + rewind(2) + "next\n",
+		},
+		{
+			name:  "a width of one gives each wide rune its own row",
+			width: 1,
+			lines: []string{"日本語"},
+			want:  "日本語\n" + rewind(3) + "next\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			r := New(&buf, true)
+			r.width = fixedWidth(tc.width)
+			r.Transient(tc.lines...)
+			r.Transient("next")
+			if got := buf.String(); got != tc.want {
+				t.Fatalf("output mismatch\n got: %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// When the window changes between the draw and the rewind, each line rewinds
+// by the smaller of its two counts: stopping short leaves residue, while going
+// too far would erase a permanent line above the block.
+func TestRendererRewindTakesTheSmallerCountAcrossAResize(t *testing.T) {
+	long := strings.Repeat("l", 150)
+	for _, tc := range []struct {
+		name         string
+		drawn, after int
+	}{
+		{name: "drawn narrow, rewound wide", drawn: 80, after: 200},
+		{name: "drawn wide, rewound narrow", drawn: 200, after: 80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			r := New(&buf, true)
+			width := tc.drawn
+			r.width = func() int { return width }
+			r.Transient(long)
+			width = tc.after
+			r.Clear()
+			if got, want := buf.String(), long+"\n"+rewind(1); got != want {
+				t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+			}
+		})
+	}
+}
+
+// Off a terminal every line is kept, so no width makes the renderer rewind.
+func TestRendererOffATerminalNeverRewindsWhateverTheWidth(t *testing.T) {
+	long := strings.Repeat("l", 150)
+	for _, width := range []int{0, 1, 80, 200} {
+		t.Run(itoa(width), func(t *testing.T) {
+			var buf bytes.Buffer
+			r := New(&buf, false)
+			r.width = fixedWidth(width)
+			r.Transient(long, "日本語")
+			r.Transient("next")
+			r.Commit("done")
+			r.Clear()
+			if got, want := buf.String(), long+"\n日本語\nnext\ndone\n"; got != want {
+				t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+			}
+		})
+	}
+}
+
+// A milestone replaces a wrapped frame as fully as a frame does, and is never
+// rewound itself.
+func TestRendererCommitAfterAWrappedBlockRewindsByRows(t *testing.T) {
+	long := strings.Repeat("l", 150)
+	var buf bytes.Buffer
+	r := New(&buf, true)
+	r.width = fixedWidth(80)
+	r.Transient(long)
+	r.Commit("done")
+	r.Clear()
+	if got, want := buf.String(), long+"\n"+rewind(2)+"done\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// The block keeps its own copy of the lines: a caller reusing the slice it
+// passed must not change what the next rewind counts.
+func TestRendererTransientKeepsItsOwnCopyOfTheLines(t *testing.T) {
+	var buf bytes.Buffer
+	r := New(&buf, true)
+	r.width = fixedWidth(80)
+	lines := []string{strings.Repeat("l", 150)}
+	r.Transient(lines...)
+	lines[0] = "x"
+	r.Clear()
+	if got, want := buf.String(), strings.Repeat("l", 150)+"\n"+rewind(2); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
 	}
 }
 

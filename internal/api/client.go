@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -299,8 +300,9 @@ type Sync struct {
 type DeployResult struct {
 	URL      string `json:"url"`
 	DeployID string `json:"deploy_id"`
-	// SyncAttemptID is on the wire but unread: deploy and rollback poll
-	// site.freshness rather than this handle.
+	// SyncAttemptID names the deploy's or rollback's go-live to the forms
+	// route: the Forms block sends it to read what this deploy changed about
+	// the site's forms. The wait itself polls site.freshness, not this handle.
 	SyncAttemptID int64 `json:"sync_attempt_id,omitempty"`
 }
 
@@ -703,11 +705,17 @@ type ErrorResponse struct {
 	// names: the one of the account's sites the host is attached to.
 	Subdomain string `json:"subdomain,omitempty"`
 
-	// RetryAfter is the whole seconds left before register will issue a new code
-	// for the address, carried by its rate_limited refusal. Zero means the
-	// server did not send it, as an older one does not. The Retry-After header
-	// carries the same number and is not read.
+	// RetryAfter is the whole seconds the server asks the client to wait.
+	// Register's rate_limited refusal carries it in the body, beside a Retry-After
+	// header holding the same number, which is not read. StartFormTest's
+	// form_test_rate_limited refusal carries it in the Retry-After header alone,
+	// and that one route fills it from the header. Zero means the server did not
+	// say, as an older one does not.
 	RetryAfter int `json:"retry_after,omitempty"`
+
+	// State is the form's state a form_not_mailing refusal of a form test names:
+	// waiting, declined or bouncing.
+	State string `json:"state,omitempty"`
 
 	// AttemptsLeft is how many failed attempts the code has left, carried by an
 	// invalid_code refusal from verify only when the request's secret is the one
@@ -724,9 +732,10 @@ type ErrorResponse struct {
 	Sites []LabeledSite `json:"sites,omitempty"`
 	Site  *LabeledSite  `json:"site,omitempty"`
 
-	// Reference is the site a key_site_not_found refusal could not match, as
-	// the server echoes it: normalized, and expanded to a full subdomain host
-	// when it holds no dot, so it may name a host the user never typed.
+	// Reference is the site that a key_site_not_found refusal, or the
+	// site_not_found answer to a forms listing, could not match, as the server
+	// echoes it: normalized, and expanded to a full subdomain host when it
+	// holds no dot, so it may name a host the user never typed.
 	Reference string `json:"reference,omitempty"`
 
 	// Limit is the most deploy keys an account may hold, carried by a
@@ -840,6 +849,10 @@ func MapError(err error) error {
 		// Distinct again. The limit is counted over an hour, so the copy says
 		// later rather than in a moment.
 		return errors.New(i18n.T("api.err_key_create_rate_limited"))
+	case "email_rate_limited":
+		// Distinct again, so a flood of address registrations inherits none of
+		// the copies above.
+		return errors.New(i18n.T("api.err_email_rate_limited"))
 	case "deploy_key_refused", "site_not_in_key", "key_site_not_found", "deploy_key_limit":
 		return deployKeyError(apiErr)
 	case "invalid_domain":
@@ -1229,6 +1242,423 @@ func (c *Client) RevokeCurrentKey() (*KeyInfo, error) {
 	return &result.Key, nil
 }
 
+// Form is one form of the account as the forms routes describe it. Label is
+// its form address, the site's printed host and the form's name joined by `/`.
+// State is the form's state (ready, waiting, declined, bouncing, or
+// not_declared for a form Declared false). SuccessPath is nil for a form with
+// no success page. Hosts are the site's hosts, sorted, and empty for a form no
+// longer declared. Every string that came from a `_forms` file (Name, Label,
+// Path, SuccessPath, To.Address) is untrusted text, returned as stored.
+type Form struct {
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	Label       string      `json:"label"`
+	Site        LabeledSite `json:"site"`
+	Path        string      `json:"path"`
+	Declared    bool        `json:"declared"`
+	State       string      `json:"state"`
+	To          FormTo      `json:"to"`
+	SuccessPath *string     `json:"success_path"`
+	Hosts       []string    `json:"hosts"`
+	Stored      FormStored  `json:"stored"`
+	MailedToday int         `json:"mailed_today"`
+	Refused     FormRefused `json:"refused"`
+}
+
+// FormTo is a form's destination with its address state. The account's login
+// address is LoginAddress true, with no Address: the forms routes never return
+// it. Otherwise State is waiting, confirmed, declined or bouncing.
+type FormTo struct {
+	LoginAddress bool   `json:"login_address"`
+	Address      string `json:"address,omitempty"`
+	State        string `json:"state"`
+}
+
+// FormStored counts a form's stored submissions. Total leaves the honeypot hits
+// out, and Honeypot counts them apart. WaitingForNotice is how many of the
+// waiting ones wait for a deploy's account notice.
+type FormStored struct {
+	Total            int             `json:"total"`
+	Honeypot         int             `json:"honeypot"`
+	ByMailState      MailStateCounts `json:"by_mail_state"`
+	WaitingForNotice int             `json:"waiting_for_notice"`
+}
+
+// MailStateCounts counts a form's stored submissions, honeypot hits apart, in
+// each mail state they can be in.
+type MailStateCounts struct {
+	Mailed   int `json:"mailed"`
+	Waiting  int `json:"waiting"`
+	Retrying int `json:"retrying"`
+	Failed   int `json:"failed"`
+	Held     int `json:"held"`
+}
+
+// FormRefused counts the posts a form refused in the last 14 days. ByReason
+// holds a non-zero count for each rule that refused any, keyed by the rule.
+type FormRefused struct {
+	Total    int            `json:"total"`
+	ByReason map[string]int `json:"by_reason"`
+}
+
+// FormList is the answer to GET /v1/forms. Site is the site the listing was
+// asked for, nil when it covers the whole account. UnknownNames counts the
+// posts of the last 14 days refused to a name the site has no form for, and is
+// nil when the listing covers the whole account. Change is what a deploy or
+// rollback changed about the site's forms, asked for by its sync attempt; it
+// is nil when it was not asked for, and when the server keeps no record for
+// that sync attempt, which reads as a change that changed nothing.
+type FormList struct {
+	Forms        []Form       `json:"forms"`
+	Site         *LabeledSite `json:"site"`
+	UnknownNames *FormRefused `json:"unknown_names"`
+	Change       *FormsChange `json:"change"`
+}
+
+// FormsChange is what one deploy or rollback changed about its site's forms
+// when it went live. Kind is deploy or rollback, and DeployID the deploy whose
+// `_forms` was applied. Declared lists every form that `_forms` declared, with
+// the destination it gave the form; Added and NoLongerDeclared the forms it
+// added and stopped declaring; DestinationChanged the forms whose destination
+// it changed; Confirmations the confirmation mails it prompted. Notice is the
+// state of the account notice the change prompted (sending, gathered or sent),
+// nil when it prompted none. Every label and address came from a `_forms` file
+// and is untrusted text, returned as stored; the deploy id is the server's,
+// shown under the same rule.
+type FormsChange struct {
+	Kind               string               `json:"kind"`
+	DeployID           string               `json:"deploy_id"`
+	AppliedAt          string               `json:"applied_at"`
+	Declared           []DeclaredForm       `json:"declared"`
+	Added              []ChangedForm        `json:"added"`
+	NoLongerDeclared   []ChangedForm        `json:"no_longer_declared"`
+	DestinationChanged []DestinationChange  `json:"destination_changed"`
+	Confirmations      []ChangeConfirmation `json:"confirmations"`
+	Notice             *string              `json:"notice"`
+}
+
+// ChangedForm names a form in a change by its ID and its form address.
+type ChangedForm struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// DeclaredForm is a form a change's `_forms` declared. To is the destination
+// it gave the form, nil when the server no longer holds that address.
+type DeclaredForm struct {
+	ID    string             `json:"id"`
+	Label string             `json:"label"`
+	To    *ChangeDestination `json:"to"`
+}
+
+// DestinationChange is a form whose destination a change replaced. From and
+// To are the destination before and after, each nil when the server no longer
+// holds that address.
+type DestinationChange struct {
+	Form ChangedForm        `json:"form"`
+	From *ChangeDestination `json:"from"`
+	To   *ChangeDestination `json:"to"`
+}
+
+// ChangeDestination is a destination as a change records it: the account's
+// login address is LoginAddress true, with no Address, since the forms routes
+// never return it; any other is its Address.
+type ChangeDestination struct {
+	LoginAddress bool   `json:"login_address"`
+	Address      string `json:"address,omitempty"`
+}
+
+// ChangeConfirmation is a confirmation mail a change prompted to Address.
+// Status is sending, sent, failed or after_notice. An address the change named
+// whose mail the server will not send, or did not, has no entry.
+type ChangeConfirmation struct {
+	Address string `json:"address"`
+	Status  string `json:"status"`
+}
+
+type formResponse struct {
+	Form *Form `json:"form"`
+}
+
+// Submission is one stored submission of a form. ReceivedAt is an ISO 8601
+// UTC time to the second. Origin is the host of the post's Origin, nil for a
+// post with none. Flags holds any of no_origin, honeypot and test. WaitingFor is
+// destination or deploy_notice for a waiting submission that waits on one of
+// them, and nil otherwise. MailedTo is where its mail was handed over, nil
+// until it has been. Host, Origin and every field are untrusted text, returned
+// as stored.
+type Submission struct {
+	ID         string            `json:"id"`
+	ReceivedAt string            `json:"received_at"`
+	Host       string            `json:"host"`
+	Origin     *string           `json:"origin"`
+	Flags      []string          `json:"flags"`
+	MailState  string            `json:"mail_state"`
+	WaitingFor *string           `json:"waiting_for"`
+	MailedTo   *MailedTo         `json:"mailed_to"`
+	Fields     []SubmissionField `json:"fields"`
+}
+
+// SubmissionField is one posted field, in the order the visitor posted them.
+type SubmissionField struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MailedTo names where a submission's mail was handed over: Address is nil when
+// it went to the account's login address, which the forms routes never return.
+type MailedTo struct {
+	LoginAddress bool    `json:"login_address"`
+	Address      *string `json:"address"`
+}
+
+// SubmissionPage is one page of GET /v1/forms/:id/submissions, newest first.
+// Next is the cursor of the following page, nil on the last one.
+type SubmissionPage struct {
+	Submissions []Submission `json:"submissions"`
+	Next        *string      `json:"next"`
+}
+
+// ListForms calls GET /v1/forms (authenticated): the account's forms, or with
+// site the forms of the one site it names, ordered by label. An empty site
+// sends no query, and the server refuses a deploy key that listing with
+// deploy_key_refused. A site that names no active site of the account fails
+// with site_not_found, whose Reference is the site as the server normalised
+// it. A deploy key may name one of its own sites, and any other site fails
+// with site_not_found, as a site that matches nothing.
+func (c *Client) ListForms(site string) (*FormList, error) {
+	path := "/v1/forms"
+	if site != "" {
+		path += "?" + url.Values{"site": {site}}.Encode()
+	}
+	var result FormList
+	if err := c.doJSON("GET", path, nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// SiteForms calls GET /v1/forms for the site with ID siteID (authenticated; a
+// deploy key may call it for one of its own sites). A non-zero change is the
+// sync attempt id a deploy or rollback of that site answered with, sent as
+// `change`, so the answer's Change says what that deploy or rollback changed
+// about the site's forms; a zero change sends no `change`, and Change is nil.
+func (c *Client) SiteForms(siteID string, change int64) (*FormList, error) {
+	query := url.Values{"site": {siteID}}
+	if change != 0 {
+		query.Set("change", strconv.FormatInt(change, 10))
+	}
+	var result FormList
+	if err := c.doJSON("GET", "/v1/forms?"+query.Encode(), nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// GetForm calls GET /v1/forms/:id (authenticated, login key only). An id that
+// names no form the account's listing holds fails with form_not_found.
+//
+// An answer that names no form is an error, as it is for CurrentKey, since the
+// caller would otherwise print a form with every row empty.
+func (c *Client) GetForm(id string) (*Form, error) {
+	var result formResponse
+	if err := c.doJSON("GET", "/v1/forms/"+url.PathEscape(id), nil, &result); err != nil {
+		return nil, err
+	}
+	if result.Form == nil || result.Form.ID == "" {
+		return nil, fmt.Errorf("%s: %w", i18n.T("api.err_parse_response"), errors.New(i18n.T("api.err_response_names_no_form")))
+	}
+	return result.Form, nil
+}
+
+// ListSubmissions calls GET /v1/forms/:id/submissions (authenticated, login key
+// only): one page of the form's stored submissions, newest first. limit is
+// always sent; before, a previous page's Next, only when it is not empty; and
+// honeypot=true only when honeypot hits are asked for, which are left out
+// otherwise.
+func (c *Client) ListSubmissions(id, before string, limit int, honeypot bool) (*SubmissionPage, error) {
+	query := url.Values{"limit": {strconv.Itoa(limit)}}
+	if before != "" {
+		query.Set("before", before)
+	}
+	if honeypot {
+		query.Set("honeypot", "true")
+	}
+	var result SubmissionPage
+	if err := c.doJSON("GET", "/v1/forms/"+url.PathEscape(id)+"/submissions?"+query.Encode(), nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// StartedFormTest is the answer to starting a form test: the test's ID, the
+// URL a test post goes to, the token that marks that post as this test, and
+// when the token expires. The token is a secret: it is sent in the test post's
+// header and shown nowhere, never printed, logged or put in an error.
+type StartedFormTest struct {
+	ID        string `json:"id"`
+	URL       string `json:"url"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// FormTest is a form test as the server judged it. State is issued, expired,
+// stored, refused or failed; Refusal is the key of the rule that refused the
+// test post, nil unless it was refused; Submission is the stored test
+// submission, nil until one is stored and again once it is purged.
+type FormTest struct {
+	ID         string      `json:"id"`
+	State      string      `json:"state"`
+	Refusal    *string     `json:"refusal"`
+	Submission *Submission `json:"submission"`
+}
+
+type startedFormTestResponse struct {
+	Test *StartedFormTest `json:"test"`
+}
+
+type formTestResponse struct {
+	Test *FormTest `json:"test"`
+}
+
+// StartFormTest calls POST /v1/forms/:id/tests (authenticated, login key
+// only) with no body. Its form_test_rate_limited refusal carries the wait in
+// the Retry-After header alone, so that refusal comes back with RetryAfter set
+// from the header; every other refusal is returned as doRaw returns it.
+//
+// An answer that names no test, or one without the URL or the token a test
+// post needs, is an error. The token is only ever held in the returned struct.
+func (c *Client) StartFormTest(id string) (*StartedFormTest, error) {
+	var result startedFormTestResponse
+	var header http.Header
+	if err := c.doJSONHeader("POST", "/v1/forms/"+url.PathEscape(id)+"/tests", nil, &result, &header); err != nil {
+		var apiErr *ErrorResponse
+		if errors.As(err, &apiErr) && apiErr.Code == "form_test_rate_limited" && apiErr.RetryAfter == 0 {
+			apiErr.RetryAfter = retryAfterSeconds(header.Get("Retry-After"))
+		}
+		return nil, err
+	}
+	if result.Test == nil || result.Test.ID == "" || result.Test.URL == "" || result.Test.Token == "" {
+		return nil, errResponseNamesNoTest()
+	}
+	return result.Test, nil
+}
+
+// retryAfterSeconds reads a Retry-After value that is a whole number of
+// seconds, digits and nothing else, and 0 for anything else: a date, a sign,
+// a fraction, or a number too large for an int.
+func retryAfterSeconds(value string) int {
+	if value == "" || strings.Trim(value, "0123456789") != "" {
+		return 0
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil {
+		return 0
+	}
+	return seconds
+}
+
+func errResponseNamesNoTest() error {
+	return fmt.Errorf("%s: %w", i18n.T("api.err_parse_response"), errors.New(i18n.T("api.err_response_names_no_test")))
+}
+
+// GetFormTest calls GET /v1/forms/:id/tests/:test_id (authenticated, login key
+// only). A test or form the account cannot see fails with form_not_found. An
+// answer that names no test, or no state, is an error.
+func (c *Client) GetFormTest(id, testID string) (*FormTest, error) {
+	var result formTestResponse
+	if err := c.doJSON("GET", "/v1/forms/"+url.PathEscape(id)+"/tests/"+url.PathEscape(testID), nil, &result); err != nil {
+		return nil, err
+	}
+	if result.Test == nil || result.Test.ID == "" || result.Test.State == "" {
+		return nil, errResponseNamesNoTest()
+	}
+	return result.Test, nil
+}
+
+// Email is one address of the account as the email routes describe it: the
+// account's login address (LoginAddress true, State login_address) or an
+// address registered for its forms to mail. State is login_address, waiting,
+// confirmed, declined or bouncing. RegisteredAt and Confirmation are nil for
+// the login address, whose rendering carries neither. Forms are the declared
+// forms that mail the address, ordered by label. Address and every label are
+// untrusted text, returned as stored.
+type Email struct {
+	Address      string             `json:"address"`
+	LoginAddress bool               `json:"login_address"`
+	State        string             `json:"state"`
+	RegisteredAt *string            `json:"registered_at"`
+	Confirmation *EmailConfirmation `json:"confirmation"`
+	Forms        []EmailForm        `json:"forms"`
+}
+
+// EmailConfirmation is where an address's confirmation mails stand, each time
+// an ISO 8601 UTC time to the second. LastSentAt is when the last confirmation
+// mail was handed to the mail service. LinkExpiresAt is when the address's
+// confirm and decline links stop working, past or future, and nil before the
+// first mail is taken on and once a link has been used. Pending is sending or
+// after_notice while a confirmation mail is on its way, and nil otherwise.
+type EmailConfirmation struct {
+	LastSentAt    *string `json:"last_sent_at"`
+	LinkExpiresAt *string `json:"link_expires_at"`
+	Pending       *string `json:"pending"`
+}
+
+// EmailForm is a form that mails an address, named by its ID and its form
+// address.
+type EmailForm struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+type emailList struct {
+	Emails []Email `json:"emails"`
+}
+
+// ListEmails calls GET /v1/emails (authenticated, login key only): the
+// account's login address first, then every address registered on it, ordered
+// by address. A non-empty address is sent as the query value the server
+// matches one address by, and an address it matches nothing by answers an
+// empty list. The query is built with url.Values, since an address may hold a
+// `+`, which the server would read as a space if it were written bare.
+func (c *Client) ListEmails(address string) ([]Email, error) {
+	path := "/v1/emails"
+	if address != "" {
+		path += "?" + url.Values{"address": {address}}.Encode()
+	}
+	var result emailList
+	if err := c.doJSON("GET", path, nil, &result); err != nil {
+		return nil, err
+	}
+	return result.Emails, nil
+}
+
+// EmailRegistration is the answer to POST /v1/emails. Email is the address's
+// rendering after the request, the login address's own when the address named
+// is the account's login address. Registered is true when the request added
+// the address to the account. Confirmation is sending when this request took a
+// confirmation mail on, and none otherwise, a mail already on its way
+// included.
+type EmailRegistration struct {
+	Email        Email  `json:"email"`
+	Registered   bool   `json:"registered"`
+	Confirmation string `json:"confirmation"`
+}
+
+// RegisterEmail calls POST /v1/emails (authenticated, login key only) to
+// register an address for the account's forms to mail. The address is sent as
+// given, and the server normalises it. Registering an address already on the
+// account is not an error: the answer then says what the request did, which
+// may be nothing.
+func (c *Client) RegisterEmail(address string) (*EmailRegistration, error) {
+	body := map[string]string{"address": address}
+	var result EmailRegistration
+	if err := c.doJSON("POST", "/v1/emails", body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // CreateSite calls POST /v1/pages/sites (authenticated).
 func (c *Client) CreateSite(subdomain string) (*Site, error) {
 	body := map[string]string{"subdomain": subdomain}
@@ -1578,6 +2008,13 @@ func (c *Client) CDNStatus(siteID string) (*CDNStatusResponse, error) {
 }
 
 func (c *Client) doJSON(method, path string, body any, result any) error {
+	return c.doJSONHeader(method, path, body, result, nil)
+}
+
+// doJSONHeader is doJSON that also hands back the answer's header through
+// header when it is not nil, for the one route whose refusal carries what the
+// caller needs in a header.
+func (c *Client) doJSONHeader(method, path string, body any, result any, header *http.Header) error {
 	var reqBody io.Reader
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
@@ -1601,7 +2038,7 @@ func (c *Client) doJSON(method, path string, body any, result any) error {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
 
-	return c.doRaw(req, result)
+	return c.doRawHeader(req, result, header)
 }
 
 // userAgent is what a request states about this client: its version and the
@@ -1648,6 +2085,12 @@ func (c *Client) userAgent() string {
 // error with no message takes that line as its message and keeps its code. Not
 // every failure from here carries a server message.
 func (c *Client) doRaw(req *http.Request, result any) error {
+	return c.doRawHeader(req, result, nil)
+}
+
+// doRawHeader is doRaw that also stores the answer's header in header when it
+// is not nil, on every answer, refusals included.
+func (c *Client) doRawHeader(req *http.Request, result any, header *http.Header) error {
 	req.Header.Set("User-Agent", c.userAgent())
 
 	resp, err := guardRedirects(c.HTTPClient).Do(req)
@@ -1655,6 +2098,9 @@ func (c *Client) doRaw(req *http.Request, result any) error {
 		return fmt.Errorf("%s: %w", i18n.T("api.err_request_failed"), err)
 	}
 	defer resp.Body.Close()
+	if header != nil {
+		*header = resp.Header
+	}
 
 	// Before the status is looked at, since a command can exit 0 having seen a
 	// response that was not a success: a best-effort read whose failure changes

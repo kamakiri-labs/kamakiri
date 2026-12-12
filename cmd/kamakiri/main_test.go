@@ -10,6 +10,8 @@ import (
 	"github.com/kamakiri-labs/kamakiri/internal/cdn"
 	"github.com/kamakiri-labs/kamakiri/internal/core"
 	"github.com/kamakiri-labs/kamakiri/internal/domain"
+	"github.com/kamakiri-labs/kamakiri/internal/email"
+	"github.com/kamakiri-labs/kamakiri/internal/forms"
 	"github.com/kamakiri-labs/kamakiri/internal/freshness"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
 	"github.com/kamakiri-labs/kamakiri/internal/syncwait"
@@ -77,6 +79,58 @@ func TestSyncWaitExitCode(t *testing.T) {
 			code, echo := syncWaitExitCode(c.err)
 			if code != c.wantCode || echo != c.wantEcho {
 				t.Errorf("syncWaitExitCode(%v) = (%d, %t), want (%d, %t)",
+					c.err, code, echo, c.wantCode, c.wantEcho)
+			}
+		})
+	}
+}
+
+func TestFormsTestExitCode(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantEcho bool
+	}{
+		{"nil/the mail handed over", nil, 0, false},
+		{"Ctrl-C", syncwait.ErrInterrupted, 130, false},
+		{"Ctrl-C wrapped", fmt.Errorf("x: %w", syncwait.ErrInterrupted), 130, false},
+		{"✗ line already on stdout", forms.ErrReported, 1, false},
+		{"✗ line already on stdout, wrapped", fmt.Errorf("x: %w", forms.ErrReported), 1, false},
+		{"a refusal of the start", errors.New("no host of toto.com is serving"), 1, true},
+		{"the version refusal", api.ErrUpgradeRequired, 1, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, echo := formsTestExitCode(c.err)
+			if code != c.wantCode || echo != c.wantEcho {
+				t.Errorf("formsTestExitCode(%v) = (%d, %t), want (%d, %t)",
+					c.err, code, echo, c.wantCode, c.wantEcho)
+			}
+		})
+	}
+}
+
+func TestEmailExitCode(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantEcho bool
+	}{
+		{"nil/registered, confirmed or the login address", nil, 0, false},
+		{"Ctrl-C", email.ErrWatchInterrupted, 130, false},
+		{"Ctrl-C wrapped", fmt.Errorf("x: %w", email.ErrWatchInterrupted), 130, false},
+		{"✗ line already on stdout", email.ErrReported, 1, false},
+		{"✗ line already on stdout, wrapped", fmt.Errorf("x: %w", email.ErrReported), 1, false},
+		{"a refusal", errors.New("info@toto is not an email address"), 1, true},
+		{"the version refusal", api.ErrUpgradeRequired, 1, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, echo := emailExitCode(c.err)
+			if code != c.wantCode || echo != c.wantEcho {
+				t.Errorf("emailExitCode(%v) = (%d, %t), want (%d, %t)",
 					c.err, code, echo, c.wantCode, c.wantEcho)
 			}
 		})
@@ -174,6 +228,7 @@ func TestFreshnessExitCode(t *testing.T) {
 		{"Ctrl-C wrapped", fmt.Errorf("x: %w", freshness.ErrInterrupted), 130, false},
 		{"terminal flush block (✗ already on stdout)", freshness.ErrFlushBlocked, 1, false},
 		{"terminal flush block wrapped", fmt.Errorf("x: %w", freshness.ErrFlushBlocked), 1, false},
+		{"site torn down (✗ already on stdout)", freshness.ErrSiteTornDown, 1, false},
 		{"transport / API / pre-wait error", errors.New("connection refused"), 1, true},
 	}
 	for _, c := range cases {

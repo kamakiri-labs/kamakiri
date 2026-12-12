@@ -12,10 +12,13 @@ import (
 
 	"github.com/kamakiri-labs/kamakiri/internal/api"
 	"github.com/kamakiri-labs/kamakiri/internal/core"
+	"github.com/kamakiri-labs/kamakiri/internal/forms"
+	"github.com/kamakiri-labs/kamakiri/internal/formsfile"
 	"github.com/kamakiri-labs/kamakiri/internal/freshness"
 	"github.com/kamakiri-labs/kamakiri/internal/headers"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
 	"github.com/kamakiri-labs/kamakiri/internal/redirects"
+	"github.com/kamakiri-labs/kamakiri/internal/reservedpath"
 	"github.com/kamakiri-labs/kamakiri/internal/sizelimit"
 )
 
@@ -23,11 +26,14 @@ const progressThreshold = 50 * 1024 * 1024
 
 // APIClient is the API surface the deploy flow needs. Deploy uploads the
 // tarball and returns once the server has queued it. GetSite reads the site
-// once before packing, for its per-deploy size limit, and then backs the
-// freshness wait that follows the upload.
+// once before anything is checked or packed, for the refusals it can end the
+// deploy with and for its per-deploy size limit, and then backs the freshness
+// wait that follows the upload. The Forms block after the wait reads through
+// the embedded forms.BlockClient.
 type APIClient interface {
 	Deploy(config []byte, tarball io.Reader) (*api.DeployResult, error)
 	GetSite(id string) (*api.Site, error)
+	forms.BlockClient
 }
 
 type tarballInfo struct {
@@ -38,6 +44,9 @@ type tarballInfo struct {
 }
 
 func (t *tarballInfo) label() string {
+	if t.fileCount == 1 {
+		return i18n.Tf("deploy.file_count_one", t.fileCount)
+	}
 	if t.fileCount > 0 {
 		return i18n.Tf("deploy.file_count", t.fileCount)
 	}
@@ -52,7 +61,11 @@ func (t *tarballInfo) label() string {
 // The duration on the upload line covers upload and queue time only; extending
 // it over the wait would conflate transport time, which the user already sees a
 // progress bar for, with reconcile and flush time.
-func Run(client APIClient, path string, noWait bool, out io.Writer) error {
+//
+// After the wait the Forms block goes to out, or the line saying the site's
+// forms could not be read to errOut (see forms.PrintBlock). Run returns the
+// wait's error itself either way, so the block never changes the exit code.
+func Run(client APIClient, path string, noWait bool, out, errOut io.Writer) error {
 	creds, err := core.LoadCredentials()
 	if err != nil {
 		return err
@@ -69,30 +82,12 @@ func Run(client APIClient, path string, noWait bool, out io.Writer) error {
 		return errors.New(i18n.T("common.err_no_site_linked"))
 	}
 
-	// Linting locally buys a fast line-numbered error and a warning for each
-	// header line the server will silently drop. An archive is not linted, since
-	// reading its embedded files is not cheap; the server parses and validates
-	// either shape and stays the single authority.
-	if stat, statErr := os.Stat(path); statErr == nil && stat.IsDir() {
-		if err := redirects.Lint(path); err != nil {
-			return err
-		}
-
-		warnings, err := headers.Lint(path)
-		if err != nil {
-			return err
-		}
-		for _, w := range warnings {
-			fmt.Fprintln(out, w)
-		}
-	}
-
 	// The site is read for every deploy, archive or directory, before anything
-	// is packed. An answer the upload would get as well (see conclusiveRefusal)
-	// ends the deploy here with the error the upload would have produced. Any
-	// other failed read does not stop it: the server is the authority on every
-	// limit, so the local check falls back to MaxTotalSize and the upload goes
-	// ahead.
+	// is checked or packed. An answer the upload would get as well (see
+	// conclusiveRefusal) ends the deploy here with the error the upload would
+	// have produced. Any other failed read does not stop it: the server is the
+	// authority on every limit, so the local check falls back to MaxTotalSize
+	// and the upload goes ahead.
 	site, err := client.GetSite(config.ID)
 	if err != nil {
 		if conclusiveRefusal(err) {
@@ -107,6 +102,24 @@ func Run(client APIClient, path string, noWait bool, out io.Writer) error {
 	// so this check stops the deploy before any of that work is done.
 	if site != nil && site.Status == "deleted" {
 		return errors.New(i18n.T("api.err_site_torn_down"))
+	}
+
+	// A directory is checked before it is packed, in the order the server
+	// checks an upload: the size and the file count, a file under the reserved
+	// path, the deploy-root _redirects, _headers, then _forms. The first
+	// refusal stops the deploy, so a directory gets the first refusal the
+	// server would give among the checks made here, before anything is packed
+	// or uploaded, and the _headers lint also warns of each header line the
+	// server will silently drop. The site read comes first because the server
+	// authenticates and loads the site before it reads the upload, and because
+	// the size check needs the site's limit. An archive is not checked, since
+	// reading its embedded files is not cheap. Every check here is a
+	// convenience: the server checks either shape again and stays the single
+	// authority.
+	if stat, statErr := os.Stat(path); statErr == nil && stat.IsDir() {
+		if err := checkDir(path, sizeLimit(site), out); err != nil {
+			return err
+		}
 	}
 
 	info, err := prepareTarball(path, sizeLimit(site))
@@ -140,9 +153,7 @@ func Run(client APIClient, path string, noWait bool, out io.Writer) error {
 	elapsed := time.Since(start)
 
 	if err != nil {
-		if showProgress {
-			fmt.Fprintln(out)
-		}
+		fmt.Fprintln(out)
 		return api.MapError(err)
 	}
 
@@ -171,7 +182,11 @@ func Run(client APIClient, path string, noWait bool, out io.Writer) error {
 	fmt.Fprintln(out, i18n.T("deploy.deploying"))
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, i18n.Tf("deploy.deploy_id", result.DeployID))
-	return freshness.Wait(client, config.ID, freshness.DeployMsgs(), out)
+	err = freshness.Wait(client, config.ID, freshness.DeployMsgs(), out)
+	if forms.BlockFollows(err) {
+		forms.PrintBlock(client, config.ID, result, forms.DeployBlock, out, errOut)
+	}
+	return err
 }
 
 type progressReader struct {
@@ -217,21 +232,69 @@ func prepareTarball(path string, maxTotalSize int64) (*tarballInfo, error) {
 	return nil, errors.New(i18n.T("deploy.err_unsupported_archive"))
 }
 
-func prepareDirTarball(dir string, maxTotalSize int64) (*tarballInfo, error) {
-	reader, stats, err := Create(dir, maxTotalSize)
-	if err != nil {
-		if errors.Is(err, ErrTooLarge) {
-			return nil, errors.New(i18n.Tf("deploy.err_too_large", sizelimit.MB(maxTotalSize)))
-		}
-		if errors.Is(err, ErrTooManyFiles) {
-			return nil, errors.New(i18n.T("deploy.err_too_many_files"))
-		}
-		return nil, err
+// checkDir runs a directory's checks in the server's order (the scan's size
+// and file count, the reserved path, _redirects, _headers, then _forms) and
+// returns the first refusal. The _headers lint's warnings are printed to out
+// only once every check has passed, so a deploy stopped by a later check
+// prints none.
+func checkDir(dir string, maxTotalSize int64, out io.Writer) error {
+	stats, err := Scan(dir, maxTotalSize)
+	if err := walkRefusal(dir, maxTotalSize, stats, err); err != nil {
+		return err
 	}
 
+	if first, count := reservedpath.PublishedUnder(stats.Paths); count > 0 {
+		return errors.New(reservedpath.Message(first, count))
+	}
+
+	if err := redirects.Lint(dir); err != nil {
+		return err
+	}
+
+	warnings, err := headers.Lint(dir)
+	if err != nil {
+		return err
+	}
+
+	if err := formsfile.Lint(dir); err != nil {
+		return err
+	}
+
+	for _, w := range warnings {
+		fmt.Fprintln(out, w)
+	}
+	return nil
+}
+
+// walkRefusal words the outcome of a walk of dir, by Scan or by Create, as the
+// deploy's refusal: a cap the walk stopped at, any other error as it is, or a
+// directory that holds nothing to deploy. It returns nil when the walk found
+// something to deploy.
+func walkRefusal(dir string, maxTotalSize int64, stats FileStats, err error) error {
+	if errors.Is(err, ErrTooLarge) {
+		return errors.New(i18n.Tf("deploy.err_too_large", sizelimit.MB(maxTotalSize)))
+	}
+	if errors.Is(err, ErrTooManyFiles) {
+		return errors.New(i18n.T("deploy.err_too_many_files"))
+	}
+	if err != nil {
+		return err
+	}
 	if stats.FileCount == 0 {
-		reader.Close()
-		return nil, errors.New(i18n.Tf("deploy.err_empty_directory", dir))
+		return errors.New(i18n.Tf("deploy.err_empty_directory", dir))
+	}
+	return nil
+}
+
+// prepareDirTarball packs dir. The tree can change after checkDir scanned it,
+// so the pack's own walk is held to the same refusals.
+func prepareDirTarball(dir string, maxTotalSize int64) (*tarballInfo, error) {
+	reader, stats, err := Create(dir, maxTotalSize)
+	if err := walkRefusal(dir, maxTotalSize, stats, err); err != nil {
+		if reader != nil {
+			reader.Close()
+		}
+		return nil, err
 	}
 
 	seeker, ok := reader.(io.ReadSeeker)

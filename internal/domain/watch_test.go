@@ -1938,3 +1938,61 @@ func TestJoinObservedValuesTreatsABlankValueAsNothing(t *testing.T) {
 		t.Errorf("joinObservedValues([\"\"]) = %q, want %q", line, i18n.T("domain.observed_nothing"))
 	}
 }
+
+// assertTwoFramesThenMilestone checks a whole TTY transcript of a wait that drew
+// two transient frames and then committed its milestones. frame1 is the output
+// when the first frame was on screen, and drawn2 the output when the second was.
+// Each frame is rewound by its own line count, and what follows the second
+// rewind is permanent: it is non-empty and carries no cursor escape.
+func assertTwoFramesThenMilestone(t *testing.T, got, frame1, drawn2 string) {
+	t.Helper()
+	if frame1 == "" || !strings.HasPrefix(drawn2, frame1+rewind(strings.Count(frame1, "\n"))) {
+		t.Fatalf("second poll output = %q, want the first frame %q rewound by its lines", drawn2, frame1)
+	}
+	frame2 := strings.TrimPrefix(drawn2, frame1+rewind(strings.Count(frame1, "\n")))
+	if frame2 == "" {
+		t.Fatal("the second poll must draw a frame")
+	}
+	prefix := drawn2 + rewind(strings.Count(frame2, "\n"))
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("output = %q, want the second frame rewound by its lines after %q", got, drawn2)
+	}
+	milestone := strings.TrimPrefix(got, prefix)
+	if milestone == "" || strings.Contains(milestone, "\033[") {
+		t.Errorf("milestone = %q, want permanent lines with no cursor escape after the last rewind", milestone)
+	}
+}
+
+// On a terminal the watch redraws its status block in place: each frame is
+// rewound by the lines it drew, and the milestones that follow are written once
+// and never rewound.
+func TestWatchRewindsEachFrameByItsLinesAndKeepsMilestones(t *testing.T) {
+	var out bytes.Buffer
+	var frame1, drawn2 string
+	polls := 0
+	client := &mockClient{listDomainsFn: func(string) (*api.DomainList, error) {
+		polls++
+		switch polls {
+		case 1:
+			return &api.DomainList{Domains: []api.Domain{cnameRow(StateAwaitingDNS, "")}}, nil
+		case 2:
+			frame1 = out.String()
+			return &api.DomainList{Domains: []api.Domain{cnameRow(StateAwaitingDNS, "")}}, nil
+		}
+		drawn2 = out.String()
+		return &api.DomainList{Domains: []api.Domain{servingRow("next.altstack.jp", "canonical")}}, nil
+	}}
+	err := runWatch(client, "site1", []string{"next.altstack.jp"}, &out, watchOpts{
+		pollSchedule: func(time.Duration) time.Duration { return 0 },
+		now:          time.Now,
+		isTTY:        true,
+		ctx:          context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("runWatch error = %v, want nil", err)
+	}
+	assertTwoFramesThenMilestone(t, out.String(), frame1, drawn2)
+	if !strings.Contains(out.String(), i18n.Tf("domain.live_url", "next.altstack.jp")) {
+		t.Errorf("output = %q, want the live URL line kept", out.String())
+	}
+}

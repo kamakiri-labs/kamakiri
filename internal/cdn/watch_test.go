@@ -1666,3 +1666,51 @@ func TestCdnWatchClearsTheFrameBeforeAbortingOnARefusal(t *testing.T) {
 		t.Errorf("output = %q, want the drawn frame rewound: %q", got, want)
 	}
 }
+
+// On a terminal the CDN watch redraws its status block in place: each frame is
+// rewound by the lines it drew, and the lines that follow once it is live are
+// written once and never rewound.
+func TestCdnWatchRewindsEachFrameByItsLinesAndKeepsMilestones(t *testing.T) {
+	var out bytes.Buffer
+	var frame1, drawn2 string
+	polls := 0
+	client := &mockClient{cdnStatusFn: func(string) (*api.CDNStatusResponse, error) {
+		polls++
+		switch polls {
+		case 1:
+			return cf(CdnStateAwaitingCFValidation), nil
+		case 2:
+			frame1 = out.String()
+			return cf(CdnStateAwaitingCFValidation), nil
+		}
+		drawn2 = out.String()
+		return cf(CdnStateActive), nil
+	}}
+	err := watchToLive(client, "site1", "cloudflare", &out, cdnWatchOpts{
+		pollSchedule: func(time.Duration) time.Duration { return 0 },
+		now:          time.Now,
+		isTTY:        true,
+		ctx:          context.Background(),
+	})
+	if err != nil {
+		t.Fatalf("watchToLive error = %v, want nil", err)
+	}
+	if frame1 == "" || !strings.HasPrefix(drawn2, frame1+rewind(strings.Count(frame1, "\n"))) {
+		t.Fatalf("second poll output = %q, want the first frame %q rewound by its lines", drawn2, frame1)
+	}
+	frame2 := strings.TrimPrefix(drawn2, frame1+rewind(strings.Count(frame1, "\n")))
+	if frame2 == "" {
+		t.Fatal("the second poll must draw a frame")
+	}
+	prefix := drawn2 + rewind(strings.Count(frame2, "\n"))
+	got := out.String()
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("output = %q, want the second frame rewound by its lines after %q", got, drawn2)
+	}
+	if milestone := strings.TrimPrefix(got, prefix); milestone == "" || strings.Contains(milestone, "\033[") {
+		t.Errorf("milestone = %q, want permanent lines with no cursor escape after the last rewind", milestone)
+	}
+	if want := "✓ live via Cloudflare"; !strings.Contains(got, want) {
+		t.Errorf("output = %q, want the live line %q kept", got, want)
+	}
+}

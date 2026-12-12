@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -48,7 +49,7 @@ func TestCreateBasicTarball(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, "css"), 0755)
 	os.WriteFile(filepath.Join(dir, "css", "style.css"), []byte("body{}"), 0644)
 
-	r, stats, err := Create(dir, MaxTotalSize)
+	r, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -88,7 +89,7 @@ func TestCreateSkipsDotfiles(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0755)
 	os.WriteFile(filepath.Join(dir, ".github", "workflows", "ci.yml"), []byte("ci"), 0644)
 
-	r, stats, err := Create(dir, MaxTotalSize)
+	r, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -109,7 +110,7 @@ func TestCreateSkipsDotfiles(t *testing.T) {
 func TestCreateEmptyDirectory(t *testing.T) {
 	dir := t.TempDir()
 
-	r, stats, err := Create(dir, MaxTotalSize)
+	r, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -129,7 +130,7 @@ func TestCreateReturnsCorrectStats(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "a.txt"), []byte(content), 0644)
 	os.WriteFile(filepath.Join(dir, "b.txt"), []byte(content), 0644)
 
-	_, stats, err := Create(dir, MaxTotalSize)
+	_, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -144,9 +145,69 @@ func TestCreateReturnsCorrectStats(t *testing.T) {
 }
 
 func TestCreateNonexistentDirectory(t *testing.T) {
-	_, _, err := Create("/nonexistent/path/that/does/not/exist", MaxTotalSize)
+	dir := filepath.Join(t.TempDir(), "missing")
+
+	_, _, err := createAndScan(t, dir, MaxTotalSize)
 	if err == nil {
 		t.Fatal("expected error for nonexistent directory")
+	}
+	want := "resolve directory: " + resolveError(t, dir).Error()
+	if err.Error() != want {
+		t.Errorf("Create() error = %q, want %q", err, want)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Create() error = %v, want it to wrap a not-exist error", err)
+	}
+}
+
+// A deploy root that is a link to a missing target is refused as a resolve
+// failure.
+func TestCreateRefusesARootLinkToAMissingTarget(t *testing.T) {
+	base := t.TempDir()
+	symlinkOrSkip(t, base, "dist", "gone")
+
+	dir := filepath.Join(base, "dist")
+	_, _, err := createAndScan(t, dir, MaxTotalSize)
+	if err == nil {
+		t.Fatal("Create() error = nil, want a refusal of the dangling root link")
+	}
+	want := "resolve directory: " + resolveError(t, dir).Error()
+	if err.Error() != want {
+		t.Errorf("Create() error = %q, want %q", err, want)
+	}
+}
+
+// resolveError is the error resolving dir's links gives, which a refusal of an
+// unresolvable deploy root wraps. Taking it from the resolution itself keeps
+// the expected line true where the temporary directory is reached through a
+// link, which changes the path the error names, and on platforms whose
+// filesystem errors read differently.
+func resolveError(t *testing.T, dir string) error {
+	t.Helper()
+	_, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		t.Fatalf("EvalSymlinks(%q) succeeded, want the failure the test relies on", dir)
+	}
+	return err
+}
+
+// A deploy root reached through a directory link is resolved before the walk,
+// so a link inside it that stays within the real tree is not mistaken for one
+// leaving the root.
+func TestCreateResolvesTheRootsOwnLinks(t *testing.T) {
+	base := t.TempDir()
+	writeFiles(t, base, map[string]string{"build/index.html": "home"})
+	symlinkOrSkip(t, base, "build/home.html", "index.html")
+	symlinkOrSkip(t, base, "dist", "build")
+
+	names, contents, stats := packTree(t, filepath.Join(base, "dist"))
+
+	want := map[string]string{"home.html": "home", "index.html": "home"}
+	if !reflect.DeepEqual(contents, want) {
+		t.Errorf("packed = %v (%q), want %v", contents, names, want)
+	}
+	if stats.FileCount != 2 || stats.TotalSize != 8 {
+		t.Errorf("stats = %d files, %d bytes, want 2 files, 8 bytes", stats.FileCount, stats.TotalSize)
 	}
 }
 
@@ -161,7 +222,7 @@ func TestCreateRejectsSymlinkOutsideDir(t *testing.T) {
 	// crafted tree could exfiltrate files outside the deploy directory.
 	os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(dir, "escape.txt"))
 
-	_, _, err := Create(dir, MaxTotalSize)
+	_, _, err := createAndScan(t, dir, MaxTotalSize)
 	if err == nil {
 		t.Fatal("expected error for symlink pointing outside directory")
 	}
@@ -172,7 +233,7 @@ func TestCreateAllowsSymlinkInsideDir(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "real.txt"), []byte("content"), 0644)
 	os.Symlink(filepath.Join(dir, "real.txt"), filepath.Join(dir, "link.txt"))
 
-	r, stats, err := Create(dir, MaxTotalSize)
+	r, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -198,7 +259,7 @@ func TestCreateEnforcesFileCountLimit(t *testing.T) {
 		os.WriteFile(filepath.Join(dir, fmt.Sprintf("file_%d.txt", i)), []byte("x"), 0644)
 	}
 
-	_, stats, err := Create(dir, MaxTotalSize)
+	_, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if !errors.Is(err, ErrTooManyFiles) {
 		t.Fatalf("Create() error = %v, want ErrTooManyFiles", err)
 	}
@@ -206,6 +267,13 @@ func TestCreateEnforcesFileCountLimit(t *testing.T) {
 	// cap rather than counting the file that was refused.
 	if stats.FileCount != MaxFileCount {
 		t.Errorf("stats.FileCount = %d, want %d", stats.FileCount, MaxFileCount)
+	}
+
+	// With the size limit set to MaxFileCount bytes, the file after the cap
+	// breaks both limits at once, since each file is one byte. The count is
+	// checked first, in a pack and in a scan alike.
+	if _, _, err := createAndScan(t, dir, int64(MaxFileCount)); !errors.Is(err, ErrTooManyFiles) {
+		t.Errorf("Create() error = %v, want ErrTooManyFiles ahead of ErrTooLarge", err)
 	}
 
 	// The sentinel above never reaches the user: the deploy path translates it
@@ -229,7 +297,7 @@ func TestCreateEnforcesTheSizeLimitItIsGiven(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "a.bin"), bytes.Repeat([]byte("x"), 1536), 0644)
 	os.WriteFile(filepath.Join(dir, "b.bin"), bytes.Repeat([]byte("y"), 512), 0644)
 
-	r, stats, err := Create(dir, 2048)
+	r, stats, err := createAndScan(t, dir, 2048)
 	if err != nil {
 		t.Fatalf("Create(dir, 2048) error = %v, want nil at exactly the limit", err)
 	}
@@ -238,7 +306,7 @@ func TestCreateEnforcesTheSizeLimitItIsGiven(t *testing.T) {
 		t.Errorf("TotalSize = %d, want 2048", stats.TotalSize)
 	}
 
-	if _, _, err := Create(dir, 2047); !errors.Is(err, ErrTooLarge) {
+	if _, _, err := createAndScan(t, dir, 2047); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("Create(dir, 2047) error = %v, want ErrTooLarge", err)
 	}
 
@@ -259,7 +327,7 @@ func TestCreateSkipsSymlinkToHiddenFile(t *testing.T) {
 	// otherwise the dotfile filter could be bypassed to leak a .env secret.
 	os.Symlink(filepath.Join(dir, ".env"), filepath.Join(dir, "config"))
 
-	r, stats, err := Create(dir, MaxTotalSize)
+	r, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -335,7 +403,7 @@ func TestCreateReturnsStatsOnLimitError(t *testing.T) {
 		os.WriteFile(filepath.Join(dir, fmt.Sprintf("file_%d.txt", i)), []byte("x"), 0644)
 	}
 
-	_, stats, err := Create(dir, MaxTotalSize)
+	_, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if !errors.Is(err, ErrTooManyFiles) {
 		t.Fatalf("Create() error = %v, want ErrTooManyFiles", err)
 	}
@@ -404,16 +472,73 @@ func readTarball(t *testing.T, r io.Reader) ([]string, map[string]string) {
 	return names, contents
 }
 
+// assertScanAgrees runs Scan on dir with the limit Create was given and fails
+// the test unless it returns what Create returned: the same stats, paths
+// included, and the same error, by its text and by every sentinel the deploy
+// path or a test tells errors apart by. Scan applies the walk's rules without
+// reading any file, so on a tree whose files can all be read the two agree.
+func assertScanAgrees(t *testing.T, dir string, maxTotalSize int64, created FileStats, createErr error) {
+	t.Helper()
+	scanned, scanErr := Scan(dir, maxTotalSize)
+	if !reflect.DeepEqual(scanned, created) {
+		t.Errorf("Scan() stats differ from Create()'s: %s", statsDiff(scanned, created))
+	}
+	if (scanErr == nil) != (createErr == nil) {
+		t.Errorf("Scan() error = %v, Create() error = %v; want both nil or the same error", scanErr, createErr)
+		return
+	}
+	if createErr == nil {
+		return
+	}
+	if scanErr.Error() != createErr.Error() {
+		t.Errorf("Scan() error = %q, Create() error = %q", scanErr, createErr)
+	}
+	for _, sentinel := range []error{ErrTooLarge, ErrTooManyFiles, fs.ErrPermission, fs.ErrNotExist} {
+		if errors.Is(scanErr, sentinel) != errors.Is(createErr, sentinel) {
+			t.Errorf("errors.Is(Scan() error, %v) = %v, but %v for Create()'s", sentinel, errors.Is(scanErr, sentinel), errors.Is(createErr, sentinel))
+		}
+	}
+}
+
+// statsDiff describes how two FileStats differ in a line short enough to read
+// when each holds 20,000 paths.
+func statsDiff(got, want FileStats) string {
+	if got.FileCount != want.FileCount || got.TotalSize != want.TotalSize || len(got.Paths) != len(want.Paths) {
+		return fmt.Sprintf("got %d files, %d bytes, %d paths; want %d files, %d bytes, %d paths",
+			got.FileCount, got.TotalSize, len(got.Paths), want.FileCount, want.TotalSize, len(want.Paths))
+	}
+	for i := range got.Paths {
+		if got.Paths[i] != want.Paths[i] {
+			return fmt.Sprintf("path %d is %q, want %q", i, got.Paths[i], want.Paths[i])
+		}
+	}
+	return fmt.Sprintf("got %#v, want %#v", got.Paths, want.Paths)
+}
+
+// createAndScan runs Create on dir, holds Scan to agreeing with it, and returns
+// what Create returned.
+func createAndScan(t *testing.T, dir string, maxTotalSize int64) (io.ReadCloser, FileStats, error) {
+	t.Helper()
+	r, stats, err := Create(dir, maxTotalSize)
+	assertScanAgrees(t, dir, maxTotalSize, stats, err)
+	return r, stats, err
+}
+
 // packTree packs dir under MaxTotalSize, failing the test on any error, and
 // returns what readTarball reads back along with the stats Create reported.
+// Create's paths must be the archive's entry names in order, and Scan must
+// agree with Create.
 func packTree(t *testing.T, dir string) ([]string, map[string]string, FileStats) {
 	t.Helper()
-	r, stats, err := Create(dir, MaxTotalSize)
+	r, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	defer r.Close()
 	names, contents := readTarball(t, r)
+	if !reflect.DeepEqual(stats.Paths, names) {
+		t.Errorf("Create() paths = %q, want the archive's entry names in order, %q", stats.Paths, names)
+	}
 	return names, contents, stats
 }
 
@@ -443,9 +568,10 @@ func pathTooLongLine(link string) string {
 }
 
 // createError runs Create on dir, expecting it to fail, and returns the error.
+// Scan must fail the same way.
 func createError(t *testing.T, dir string) error {
 	t.Helper()
-	r, _, err := Create(dir, MaxTotalSize)
+	r, _, err := createAndScan(t, dir, MaxTotalSize)
 	if err == nil {
 		r.Close()
 		t.Fatal("Create() error = nil, want a refusal")
@@ -616,20 +742,20 @@ func TestCreateCountsFilesReachedThroughLinksTowardTheCaps(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"shared/a.bin": strings.Repeat("x", 1000)})
 	symlinkOrSkip(t, dir, "copy", "shared")
 
-	r, stats, err := Create(dir, 2000)
+	r, stats, err := createAndScan(t, dir, 2000)
 	if err != nil {
 		t.Fatalf("Create(dir, 2000) error = %v", err)
 	}
 	r.Close()
-	if want := (FileStats{FileCount: 2, TotalSize: 2000}); stats != want {
+	if want := (FileStats{FileCount: 2, TotalSize: 2000, Paths: []string{"copy/a.bin", "shared/a.bin"}}); !reflect.DeepEqual(stats, want) {
 		t.Errorf("stats = %+v, want %+v", stats, want)
 	}
 
-	_, stats, err = Create(dir, 1999)
+	_, stats, err = createAndScan(t, dir, 1999)
 	if !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("Create(dir, 1999) error = %v, want ErrTooLarge", err)
 	}
-	if want := (FileStats{FileCount: 1, TotalSize: 1000}); stats != want {
+	if want := (FileStats{FileCount: 1, TotalSize: 1000, Paths: []string{"copy/a.bin"}}); !reflect.DeepEqual(stats, want) {
 		t.Errorf("stats on refusal = %+v, want %+v", stats, want)
 	}
 }
@@ -679,27 +805,50 @@ func TestCreateBoundsAFanOutOfDirectoryLinks(t *testing.T) {
 	}
 	lowerMaxLinkedDirs(t, 31)
 
-	// Create runs on its own goroutine so that a walk the bound fails to stop
-	// fails this test within a minute instead of hanging the whole package.
-	done := make(chan error, 1)
+	// Create and Scan run on their own goroutine so that a walk the bound fails
+	// to stop fails this test within a minute instead of hanging the whole
+	// package.
+	type walked struct {
+		stats FileStats
+		err   error
+	}
+	done := make(chan walked, 1)
 	go func() {
-		r, _, err := Create(dir, MaxTotalSize)
+		r, created, createErr := Create(dir, MaxTotalSize)
 		if r != nil {
 			r.Close()
 		}
-		done <- err
+		done <- walked{created, createErr}
 	}()
 
-	var err error
+	var created walked
 	select {
-	case err = <-done:
+	case created = <-done:
 	case <-time.After(time.Minute):
 		t.Fatal("Create() still walking after a minute: the fan-out was not bounded")
 	}
 
 	want := fanoutLine(31, "l0"+strings.Repeat("/a", 28)+"/b")
-	if err == nil || err.Error() != want {
-		t.Errorf("Create() error = %v, want %q", err, want)
+	if created.err == nil || created.err.Error() != want {
+		t.Errorf("Create() error = %v, want %q", created.err, want)
+	}
+
+	scanned := make(chan walked, 1)
+	go func() {
+		stats, err := Scan(dir, MaxTotalSize)
+		scanned <- walked{stats, err}
+	}()
+	var scan walked
+	select {
+	case scan = <-scanned:
+	case <-time.After(time.Minute):
+		t.Fatal("Scan() still walking after a minute: the fan-out was not bounded")
+	}
+	if !reflect.DeepEqual(scan.stats, created.stats) {
+		t.Errorf("Scan() stats differ from Create()'s: %s", statsDiff(scan.stats, created.stats))
+	}
+	if scan.err == nil || scan.err.Error() != want {
+		t.Errorf("Scan() error = %v, want %q", scan.err, want)
 	}
 }
 
@@ -809,12 +958,40 @@ func TestCreateChecksTheSizeLimitBeforeOpeningAFile(t *testing.T) {
 		t.Fatalf("os.Chmod: %v", err)
 	}
 
-	_, stats, err := Create(dir, 1024)
+	_, stats, err := createAndScan(t, dir, 1024)
 	if !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("Create(dir, 1024) error = %v, want ErrTooLarge", err)
 	}
-	if stats != (FileStats{}) {
+	if !reflect.DeepEqual(stats, FileStats{}) {
 		t.Errorf("stats on refusal = %+v, want nothing packed", stats)
+	}
+}
+
+// A deploy root that resolves but cannot be opened is refused as a resolve
+// failure by both walks, so the scan the deploy runs first gives the user the
+// same context the pack does.
+func TestCreateAndScanRefuseARootThatCannotBeOpened(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory modes do not deny reading on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can open a directory whatever its mode")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatalf("os.Chmod: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0755) })
+
+	_, _, err := createAndScan(t, dir, MaxTotalSize)
+	if err == nil {
+		t.Fatal("Create() error = nil, want a refusal of the unreadable root")
+	}
+	if want := "resolve directory: "; !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("Create() error = %q, want it to start with %q", err, want)
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("Create() error = %v, want it to wrap a permission error", err)
 	}
 }
 
@@ -1267,7 +1444,7 @@ func TestCreateCountsTheRootWellKnownTowardTheFileCountCap(t *testing.T) {
 	}
 	writeFiles(t, dir, files)
 
-	_, stats, err := Create(dir, MaxTotalSize)
+	_, stats, err := createAndScan(t, dir, MaxTotalSize)
 	if !errors.Is(err, ErrTooManyFiles) {
 		t.Fatalf("Create() error = %v, want ErrTooManyFiles", err)
 	}
@@ -1417,10 +1594,53 @@ func TestCreateRefusesAFileReplacedAfterItWasChecked(t *testing.T) {
 	}
 }
 
-func TestGroupThousands(t *testing.T) {
-	for n, want := range map[int]string{0: "0", 999: "999", 1000: "1,000", 20000: "20,000", 1234567: "1,234,567"} {
-		if got := groupThousands(n); got != want {
-			t.Errorf("groupThousands(%d) = %q, want %q", n, got, want)
+// Scan reads no file, so a file Create cannot open still scans, counted with
+// its size and path like any other.
+func TestScanSucceedsOnAFileCreateCannotOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes do not deny reading on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can open a file whatever its mode")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"index.html": "hi", "secret.bin": "xyz"})
+	if err := os.Chmod(filepath.Join(dir, "secret.bin"), 0); err != nil {
+		t.Fatalf("os.Chmod: %v", err)
+	}
+
+	if r, _, err := Create(dir, MaxTotalSize); !errors.Is(err, fs.ErrPermission) {
+		if r != nil {
+			r.Close()
 		}
+		t.Fatalf("Create() error = %v, want the open's permission error", err)
+	}
+
+	stats, err := Scan(dir, MaxTotalSize)
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	want := FileStats{FileCount: 2, TotalSize: 5, Paths: []string{"index.html", "secret.bin"}}
+	if !reflect.DeepEqual(stats, want) {
+		t.Errorf("Scan() stats = %+v, want %+v", stats, want)
+	}
+}
+
+// beforeOpen is the window between a file's checks and its open, which only
+// packing has.
+func TestScanNeverCallsBeforeOpen(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"index.html": "hi", "a/b.css": "b", ".well-known/security.txt": "contact"})
+	saved := beforeOpen
+	beforeOpen = func(resolved string) { t.Errorf("Scan() called beforeOpen for %s", resolved) }
+	t.Cleanup(func() { beforeOpen = saved })
+
+	stats, err := Scan(dir, MaxTotalSize)
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	want := FileStats{FileCount: 3, TotalSize: 10, Paths: []string{".well-known/security.txt", "a/b.css", "index.html"}}
+	if !reflect.DeepEqual(stats, want) {
+		t.Errorf("Scan() stats = %+v, want %+v", stats, want)
 	}
 }

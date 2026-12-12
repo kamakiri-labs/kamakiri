@@ -1,7 +1,9 @@
 // Package testhooks is the only reader of the CLI's test-only environment
 // variables, the switches an automated suite uses to drive the CLI against a
 // local stack: one bypasses the CDN certificate gate, which has no real edge to
-// probe there, and one shortens the freshness wait's poll cadence.
+// probe there, one shortens the freshness wait's poll cadence, and one sends a
+// form test's post and its success-page fetch to the local edge, since a
+// site's host does not resolve there.
 //
 // Getenv returns a variable's value only in a build made with the testhooks
 // build tag. In any other build it returns "" without reading the environment,
