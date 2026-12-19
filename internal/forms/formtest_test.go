@@ -37,20 +37,21 @@ const (
 )
 
 const (
-	postingLine     = "Posting a test submission to https://toto.com/_kamakiri/forms/contact\n"
-	storedLine      = "✓ test submission stored\n"
-	successLine     = "✓ success page answers 200: https://toto.com/thanks/\n"
-	mailedLines     = "✓ mail handed to our mail service for info@toto.com\n" + lookForLine
-	lookForLine     = "Look for \"[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信\" at info@toto.com, in spam too.\n"
-	stoppedEarly    = "Stopped. The test post may or may not have arrived; run `kamakiri forms submissions toto.com/contact` to check.\n"
-	stoppedStored   = "Stopped watching. The test submission is stored and will be mailed; run `kamakiri forms submissions toto.com/contact` to see its mail state.\n"
-	tornDownLine    = "✗ toto.com/contact no longer exists; its site was torn down.\n"
-	notHTTPSLine    = "✗ the test post could not be sent: the address the server gave is not an https URL this CLI can post to\n"
-	handingFrame    = "⧗ handing the mail to our mail service…"
-	retryingFrame   = "⧗ the mail service has not accepted it yet; retrying"
-	noticeFrame     = "⧗ waiting for this account's deploy notice to go out first"
-	arrivalFrame    = "⧗ waiting to see whether the test post reached Kamakiri Forms…"
-	didNotReachTail = ". Something between this machine and our servers may have stopped it, such as a CDN in front of the site that does not forward posts, or a previous host of the site that this machine still reaches.\n"
+	postingLine             = "Posting a test submission to https://toto.com/_kamakiri/forms/contact\n"
+	storedLine              = "✓ test submission stored\n"
+	successLine             = "✓ success page answers 200: https://toto.com/thanks/\n"
+	mailedLines             = "✓ mail sent to info@toto.com\n" + lookForLine
+	lookForLine             = "Look for \"[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信\" at info@toto.com, in spam too.\n"
+	stoppedEarly            = "Stopped. The test post may or may not have arrived; run `kamakiri forms submissions toto.com/contact` to check.\n"
+	stoppedStored           = "Stopped watching. The test submission is stored and will be mailed; run `kamakiri forms submissions toto.com/contact` to see its mail state.\n"
+	tornDownLine            = "✗ toto.com/contact no longer exists; its site was torn down.\n"
+	notHTTPSLine            = "✗ the test post could not be sent: the address the server gave is not an https URL this CLI can post to\n"
+	handingFrame            = "⧗ sending the mail…"
+	retryingFrame           = "⧗ the mail has not gone out yet; retrying"
+	noticeFrame             = "⧗ waiting for this account's deploy notice to go out first"
+	arrivalFrame            = "⧗ waiting to see whether the test post reached Kamakiri Forms…"
+	answeredRateLimitedLine = "✗ the test post was answered 429 (rate limited) before Kamakiri Forms read it as a test. Run the test again in a minute. If it keeps happening, a CDN in front of the site may be limiting posts.\n"
+	didNotReachTail         = ". Something between this machine and our servers may have stopped it, such as a CDN in front of the site that does not forward posts, or a previous host of the site that this machine still reaches.\n"
 )
 
 // swap replaces a package seam for one test.
@@ -186,12 +187,17 @@ func newSite(t *testing.T, http2 bool, handle http.HandlerFunc) *site {
 	return s
 }
 
-// holdUntilCancelled keeps a request open until the client gives up on it.
+// holdUntilCancelled keeps a request open until the client gives up on it,
+// then drops the connection with no answer. Returning instead would write a
+// 200, and a client that gives up on a TLS connection sends its close alert
+// before it closes the socket, so that 200 can reach it in between and be
+// taken for the answer.
 func holdUntilCancelled(r *http.Request) {
 	select {
 	case <-r.Context().Done():
 	case <-time.After(20 * time.Second):
 	}
+	panic(http.ErrAbortHandler)
 }
 
 func testForm() api.Form {
@@ -290,7 +296,7 @@ func TestTestHappyPathByteForByte(t *testing.T) {
 			},
 			reads: []fakeTestRead{testState("stored"), storedIn("mailed", nil, &api.MailedTo{LoginAddress: true})},
 			want: postingLine + storedLine + successLine +
-				"✓ mail handed to our mail service for your login address\n" +
+				"✓ mail sent to your login address\n" +
 				"Look for \"[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信\" in your login address's inbox, in spam too.\n",
 			gets: []string{"/thanks/"},
 		},
@@ -459,7 +465,7 @@ func TestTestStartRefusals(t *testing.T) {
 	bouncingForm := mailing(testForm(), "info@toto.com", "bouncing")
 	bouncingForm.State = "bouncing"
 	bouncingLogin := testForm()
-	bouncingLogin.To = api.FormTo{LoginAddress: true, State: "login_address"}
+	bouncingLogin.To = api.FormTo{LoginAddress: true, State: "bouncing"}
 	bouncingLogin.State = "bouncing"
 
 	notMailing := func(state string) *api.ErrorResponse {
@@ -505,9 +511,9 @@ func TestTestStartRefusals(t *testing.T) {
 			want: `no host of toto.com is serving, so the form cannot be posted to. Run "kamakiri status" in the site's directory to see its domains`},
 		{name: "not mailing, declined", form: declinedForm, startErr: notMailing("declined"), want: declinedLine},
 		{name: "not mailing, waiting", form: waitingForm, startErr: notMailing("waiting"),
-			want: "toto.com/contact cannot be tested: info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it."},
+			want: "toto.com/contact cannot be tested: info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it, with --resend if its link was lost."},
 		{name: "not mailing, bouncing", form: bouncingForm, startErr: notMailing("bouncing"),
-			want: "toto.com/contact cannot be tested: mail to info@toto.com bounced, so posts are stored but not mailed. Name another address in to= and deploy, or ask its owner to confirm from a confirmation mail we sent while its link still works."},
+			want: "toto.com/contact cannot be tested: mail to info@toto.com bounced, so posts are stored but not mailed. Run `kamakiri email register info@toto.com --resend` to send a new confirmation link, or name another address in to= and deploy."},
 		{name: "not mailing, the login address bouncing", form: bouncingLogin, startErr: notMailing("bouncing"),
 			want: "toto.com/contact cannot be tested: form mail to your login address bounced, so posts are stored but not mailed. It clears the next time you log in with `kamakiri login`."},
 		{name: "not mailing, the state changed since the form was read", form: declared, startErr: notMailing("declined"),
@@ -654,6 +660,11 @@ func TestTestOutcomeOfAnAnsweredPost(t *testing.T) {
 		{"still issued after another answer", 200, testState("issued"),
 			"✗ the test post did not reach Kamakiri Forms (answered 200)" + didNotReachTail},
 		{"expired", 403, testState("expired"),
+			"✗ the test post did not reach Kamakiri Forms (answered 403)" + didNotReachTail},
+		{"still issued after a 429", 429, testState("issued"), answeredRateLimitedLine},
+		{"expired after a 429", 429, testState("expired"), answeredRateLimitedLine},
+		{"an unknown state after a 429", 429, testState("pondering"), answeredRateLimitedLine},
+		{"still issued after another 4xx", 403, testState("issued"),
 			"✗ the test post did not reach Kamakiri Forms (answered 403)" + didNotReachTail},
 		{"the site torn down", 200, readFails(formNotFound()), tornDownLine},
 	} {
@@ -1243,6 +1254,7 @@ func TestTestMailWaitEnds(t *testing.T) {
 	}
 	named := func(state string) api.FormTo { return api.FormTo{Address: "info@toto.com", State: state} }
 	login := api.FormTo{LoginAddress: true, State: "login_address"}
+	bouncingLogin := api.FormTo{LoginAddress: true, State: "bouncing"}
 	gone := fakeTestRead{test: &api.FormTest{ID: testID, State: "stored"}}
 
 	for _, tc := range []struct {
@@ -1254,40 +1266,40 @@ func TestTestMailWaitEnds(t *testing.T) {
 		ok        bool
 	}{
 		{name: "failed", reads: []fakeTestRead{storedIn("failed", nil, nil)},
-			want: "✗ sending the test mail kept failing for 24 hours, so it was not handed to our mail service. Run the test again later; if it fails the same way, please contact us.\n"},
+			want: "✗ sending the test mail kept failing for 24 hours, so it was not sent. Run the test again later; if it fails the same way, please contact us.\n"},
 		{name: "the destination waiting", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
 			formReads: []fakeFormRead{{form: withTo(named("waiting"), "waiting")}},
-			want:      "✗ info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it.\n"},
+			want:      "✗ info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it, with --resend if its link was lost.\n"},
 		{name: "the destination declined", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
 			formReads: []fakeFormRead{{form: withTo(named("declined"), "declined")}},
 			want:      "✗ info@toto.com declined, so posts are stored but not mailed. Name another address in to= and deploy.\n"},
 		{name: "the destination bouncing", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
 			formReads: []fakeFormRead{{form: withTo(named("bouncing"), "bouncing")}},
-			want:      "✗ Mail to info@toto.com bounced, so posts are stored but not mailed. Name another address in to= and deploy, or ask its owner to confirm from a confirmation mail we sent while its link still works.\n"},
+			want:      "✗ Mail to info@toto.com bounced, so posts are stored but not mailed. Run `kamakiri email register info@toto.com --resend` to send a new confirmation link, or name another address in to= and deploy.\n"},
 		{name: "the destination of a form no longer declared declined", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
 			formReads: []fakeFormRead{{form: withTo(named("declined"), "not_declared")}},
 			want:      "✗ info@toto.com declined, so posts are stored but not mailed. Name another address in to= and deploy.\n"},
 		{name: "the login address bouncing", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
-			formReads: []fakeFormRead{{form: withTo(login, "bouncing")}},
+			formReads: []fakeFormRead{{form: withTo(bouncingLogin, "bouncing")}},
 			want:      "✗ Form mail to your login address bounced, so posts are stored but not mailed. It clears the next time you log in with `kamakiri login`.\n"},
 		{name: "the login address bouncing, on a form no longer declared", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
-			formReads: []fakeFormRead{{form: withTo(login, "not_declared")}},
+			formReads: []fakeFormRead{{form: withTo(bouncingLogin, "not_declared")}},
 			want:      "✗ Form mail to your login address bounced, so posts are stored but not mailed. It clears the next time you log in with `kamakiri login`.\n"},
 		{name: "a destination changed by a deploy to the login address keeps waiting", reads: []fakeTestRead{storedIn("waiting", destination, nil), mailedTo("info@toto.com")},
 			formReads: []fakeFormRead{{form: withTo(login, "ready")}},
 			want:      mailedLines, ok: true},
 		{name: "a destination changed by a deploy to one not yet confirmed", reads: []fakeTestRead{storedIn("waiting", destination, nil)},
 			formReads: []fakeFormRead{{form: withTo(api.FormTo{Address: "new@toto.com", State: "waiting"}, "waiting")}},
-			want:      "✗ new@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register new@toto.com` to follow it.\n"},
+			want:      "✗ new@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register new@toto.com` to follow it, with --resend if its link was lost.\n"},
 		{name: "the destination recovers", reads: []fakeTestRead{storedIn("waiting", destination, nil), storedIn("waiting", destination, nil), mailedTo("info@toto.com")},
 			formReads: []fakeFormRead{{form: withTo(named("confirmed"), "ready")}, {form: withTo(named("confirmed"), "not_declared")}},
 			want:      mailedLines, ok: true},
 		{name: "mailed to the login address", reads: []fakeTestRead{storedIn("mailed", nil, &api.MailedTo{LoginAddress: true})},
-			want: "✓ mail handed to our mail service for your login address\n" +
+			want: "✓ mail sent to your login address\n" +
 				"Look for \"[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信\" in your login address's inbox, in spam too.\n",
 			ok: true},
 		{name: "mailed to another address than the form named", reads: []fakeTestRead{mailedTo("new@toto.com")},
-			want: "✓ mail handed to our mail service for new@toto.com\n" +
+			want: "✓ mail sent to new@toto.com\n" +
 				"Look for \"[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信\" at new@toto.com, in spam too.\n",
 			ok: true},
 		{name: "mailed with no record of where", reads: []fakeTestRead{storedIn("mailed", nil, nil)}, want: mailedLines, ok: true},
@@ -1304,7 +1316,7 @@ func TestTestMailWaitEnds(t *testing.T) {
 				return f
 			},
 			reads: []fakeTestRead{storedIn("mailed", nil, nil)},
-			want: "✓ mail handed to our mail service for your login address\n" +
+			want: "✓ mail sent to your login address\n" +
 				"Look for \"[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信\" in your login address's inbox, in spam too.\n",
 			ok: true},
 		{name: "the form gone on a read of the test", reads: []fakeTestRead{waiting(), readFails(formNotFound())}, want: tornDownLine},
@@ -1516,6 +1528,6 @@ func TestTestHappyPathInJapanese(t *testing.T) {
 	assertOut(t, out, "https://toto.com/_kamakiri/forms/contact にテスト送信をしています\n"+
 		"✓ テスト送信を保存しました\n"+
 		"✓ 送信後のページが200を返しました: https://toto.com/thanks/\n"+
-		"✓ info@toto.com 宛てのメールをメール送信サービスに渡しました\n"+
+		"✓ info@toto.com 宛てにメールを送信しました\n"+
 		"info@toto.com で「[toto.com/contact] Test submission from toto.com / toto.com からのテスト送信」を探してください。迷惑メールフォルダも確認してください。\n")
 }

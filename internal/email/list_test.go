@@ -49,7 +49,7 @@ func (f *fakeClient) ListEmails(address string) ([]api.Email, error) {
 	return f.emails, nil
 }
 
-func (f *fakeClient) RegisterEmail(string) (*api.EmailRegistration, error) {
+func (f *fakeClient) RegisterEmail(string, bool) (*api.EmailRegistration, error) {
 	return nil, errors.New("RegisterEmail is not part of a listing")
 }
 
@@ -245,6 +245,43 @@ func TestListMarksEndedLinksOnlyForAWaitingAddress(t *testing.T) {
 		"c@toto.com  bouncing   -\n"
 	if got := list(t, client); got != want {
 		t.Errorf("List() printed:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A waiting address whose mail is queued is marked as such, whether or not
+// the answer says why; a bouncing address whose mail is queued gets no mark.
+func TestListMarksAQueuedMail(t *testing.T) {
+	loggedIn(t)
+	queued := func(address, state string, why *api.EmailQueued) api.Email {
+		return api.Email{Address: address, State: state, Forms: []api.EmailForm{},
+			Confirmation: &api.EmailConfirmation{LastSentAt: ptr("2026-11-25T01:15:10Z"), Pending: ptr("queued"), Queued: why}}
+	}
+	why := &api.EmailQueued{Reason: "account_daily", NotBefore: "2026-11-26T15:00:00Z", Asked: true}
+	pastLinks := queued("d@toto.com", "waiting", why)
+	pastLinks.Confirmation.LinkExpiresAt = ptr("2026-11-19T02:59:00Z")
+	client := &fakeClient{emails: []api.Email{
+		queued("a@toto.com", "waiting", why),
+		queued("b@toto.com", "waiting", nil),
+		queued("c@toto.com", "bouncing", why),
+		pastLinks,
+	}}
+	want := "" +
+		"ADDRESS     STATE                                   USED BY\n" +
+		"a@toto.com  waiting for confirmation (mail queued)  -\n" +
+		"b@toto.com  waiting for confirmation (mail queued)  -\n" +
+		"c@toto.com  bouncing                                -\n" +
+		"d@toto.com  waiting for confirmation (mail queued)  -\n"
+	if got := list(t, client); got != want {
+		t.Errorf("List() printed:\n%s\nwant:\n%s", got, want)
+	}
+
+	useLanguage(t, "ja")
+	wantJA := "" +
+		"アドレス    状態                        送信元フォーム\n" +
+		"a@toto.com  確認待ち（メール送信待ち）  -\n"
+	client = &fakeClient{emails: []api.Email{queued("a@toto.com", "waiting", why)}}
+	if got := list(t, client); got != wantJA {
+		t.Errorf("List() in Japanese printed:\n%s\nwant:\n%s", got, wantJA)
 	}
 }
 

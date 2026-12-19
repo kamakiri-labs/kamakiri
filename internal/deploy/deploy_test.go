@@ -1434,6 +1434,38 @@ func TestDeployLintsFormsBeforeUpload(t *testing.T) {
 	assertReadOnceBeforeDeploy(t, client)
 }
 
+// The local lint cannot know the site's forms cap, so a _forms declaring more
+// forms than the site may have is uploaded, and the server's refusal, which
+// names the site and the cap, is returned as it stands.
+func TestDeployReturnsTheServersFormsCapRefusal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	dir := filepath.Join(".", "dist")
+	createFiles(t, dir, map[string]string{
+		"index.html": "<html></html>",
+		"_forms":     "a\nb\nc\nd\ne\nf\ng to=info@toto.com\n",
+	})
+
+	const serverMsg = "too many forms: toto.com can have at most 5, and this deploy's _forms declares 7. Remove 2 and deploy again."
+	client := &mockClient{
+		deployFn: func(_ []byte, tarball io.Reader) (*api.DeployResult, error) {
+			io.Copy(io.Discard, tarball)
+			return nil, &api.ErrorResponse{Code: "form_limit_reached", Message: serverMsg}
+		},
+		getSiteFn: flunkGetSite(t),
+	}
+
+	err := Run(client, dir, false, io.Discard, io.Discard)
+	if err == nil || err.Error() != serverMsg {
+		t.Errorf("Run() error = %v, want the server message %q", err, serverMsg)
+	}
+	if !client.deployed {
+		t.Error("Deploy was not called: the local lint must not count forms")
+	}
+}
+
 // The _headers warnings are printed once every check has passed, the _forms
 // lint included, so a deploy that _forms stops prints none.
 func TestDeployPrintsTheHeadersWarningsOnlyOnceFormsPasses(t *testing.T) {

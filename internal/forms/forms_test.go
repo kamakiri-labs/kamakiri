@@ -623,7 +623,7 @@ func TestShowAReadyFormWithNothingInIt(t *testing.T) {
 		"To:            login address\n" +
 		"State:         ready\n" +
 		"Success path:  (thank-you page)\n" +
-		"Stored:        0 submissions, 0 honeypot hits\n" +
+		"Stored:        0 submissions\n" +
 		"Mailed today:  1 of 50\n" +
 		"\n" +
 		"Refused posts, last 14 days: none\n"
@@ -685,7 +685,7 @@ func TestShowEveryStateWordAndLine(t *testing.T) {
 			name: "waiting for confirmation",
 			form: func(f api.Form) api.Form { f = mailing(f, "info@toto.com", "waiting"); f.State = "waiting"; return f },
 			word: "waiting for confirmation",
-			line: "info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it.",
+			line: "info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it, with --resend if its link was lost.",
 		},
 		{
 			name: "declined",
@@ -697,11 +697,11 @@ func TestShowEveryStateWordAndLine(t *testing.T) {
 			name: "bouncing",
 			form: func(f api.Form) api.Form { f = mailing(f, "info@toto.com", "bouncing"); f.State = "bouncing"; return f },
 			word: "not mailing (bouncing)",
-			line: "Mail to info@toto.com bounced, so posts are stored but not mailed. Name another address in to= and deploy, or ask its owner to confirm from a confirmation mail we sent while its link still works.",
+			line: "Mail to info@toto.com bounced, so posts are stored but not mailed. Run `kamakiri email register info@toto.com --resend` to send a new confirmation link, or name another address in to= and deploy.",
 		},
 		{
 			name: "bouncing to the login address",
-			form: func(f api.Form) api.Form { f.State = "bouncing"; return f },
+			form: func(f api.Form) api.Form { f.To.State, f.State = "bouncing", "bouncing"; return f },
 			word: "not mailing (bouncing)",
 			line: "Form mail to your login address bounced, so posts are stored but not mailed. It clears the next time you log in with `kamakiri login`.",
 		},
@@ -759,7 +759,7 @@ func TestShowTheDeployNoticeLine(t *testing.T) {
 
 	waiting := mailing(ready, "info@toto.com", "waiting")
 	waiting.State = "waiting"
-	want := "\ninfo@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it.\n" + notice + "\n\nRefused posts, last 14 days: none\n"
+	want := "\ninfo@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it, with --resend if its link was lost.\n" + notice + "\n\nRefused posts, last 14 days: none\n"
 	if got := showTail(t, waiting); got != want {
 		t.Errorf("a waiting form printed:\n%s\nwant:\n%s", got, want)
 	}
@@ -774,8 +774,8 @@ func TestShowTheStoredRow(t *testing.T) {
 		stored api.FormStored
 		want   string
 	}{
-		{"nothing", api.FormStored{}, "0 submissions, 0 honeypot hits"},
-		{"one mailed", api.FormStored{Total: 1, ByMailState: api.MailStateCounts{Mailed: 1}}, "1 submission, 0 honeypot hits"},
+		{"nothing", api.FormStored{}, "0 submissions"},
+		{"one mailed", api.FormStored{Total: 1, ByMailState: api.MailStateCounts{Mailed: 1}}, "1 submission"},
 		{"every one mailed", api.FormStored{Total: 4, Honeypot: 1, ByMailState: api.MailStateCounts{Mailed: 4}}, "4 submissions, 1 honeypot hit"},
 		{"waiting", api.FormStored{Total: 3, Honeypot: 5, ByMailState: api.MailStateCounts{Mailed: 1, Waiting: 2}}, "3 submissions (2 waiting), 5 honeypot hits"},
 		{
@@ -786,15 +786,38 @@ func TestShowTheStoredRow(t *testing.T) {
 		{
 			"every waiting one waits for the notice",
 			api.FormStored{Total: 2, ByMailState: api.MailStateCounts{Waiting: 2}, WaitingForNotice: 2},
-			"2 submissions (2 waiting (deploy notice)), 0 honeypot hits",
+			"2 submissions (2 waiting (deploy notice))",
 		},
-		{"held only", api.FormStored{Total: 1, ByMailState: api.MailStateCounts{Held: 1}}, "1 submission (1 held), 0 honeypot hits"},
+		{"held only", api.FormStored{Total: 1, ByMailState: api.MailStateCounts{Held: 1}}, "1 submission (1 held)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := form("f_7Hq2xK9pLm", "toto.com", "contact")
 			f.Stored = tc.stored
 			got := showOutput(t, f)
 			if !strings.Contains(got, "\nStored:        "+tc.want+"\n") {
+				t.Errorf("Show() printed:\n%s\nwant the Stored row %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The Stored row in Japanese names the honeypot hits only when there are any.
+func TestShowTheStoredRowInJapanese(t *testing.T) {
+	useLanguage(t, "ja")
+	for _, tc := range []struct {
+		name   string
+		stored api.FormStored
+		want   string
+	}{
+		{"no hit", api.FormStored{Total: 3, ByMailState: api.MailStateCounts{Mailed: 1, Waiting: 2}}, "送信3件（待機中2件）"},
+		{"nothing stored", api.FormStored{}, "送信0件"},
+		{"one hit", api.FormStored{Total: 4, Honeypot: 1, ByMailState: api.MailStateCounts{Mailed: 4}}, "送信4件、ハニーポット1件"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := form("f_7Hq2xK9pLm", "toto.com", "contact")
+			f.Stored = tc.stored
+			got := showOutput(t, f)
+			if !strings.Contains(got, "保存:") || !strings.Contains(got, "  "+tc.want+"\n") {
 				t.Errorf("Show() printed:\n%s\nwant the Stored row %q", got, tc.want)
 			}
 		})
@@ -863,7 +886,7 @@ func TestShowEscapesEveryValueItShows(t *testing.T) {
 		`To:            info@toto.com\xE2\x80\xA8x` + "\n" +
 		"State:         declined\n" +
 		`Success path:  /thanks/\x0D\x0ALocation: evil` + "\n" +
-		"Stored:        0 submissions, 0 honeypot hits\n" +
+		"Stored:        0 submissions\n" +
 		"Mailed today:  0 of 50\n" +
 		"\n" +
 		`info@toto.com\xE2\x80\xA8x declined, so posts are stored but not mailed. Name another address in to= and deploy.` + "\n" +
@@ -943,7 +966,7 @@ func TestShowEveryStateWordInJapanese(t *testing.T) {
 		{"waiting", func(f api.Form) api.Form { f = mailing(f, "info@toto.com", "waiting"); f.State = "waiting"; return f }, "確認待ち"},
 		{"declined", func(f api.Form) api.Form { f = mailing(f, "info@toto.com", "declined"); f.State = "declined"; return f }, "拒否済み"},
 		{"bouncing", func(f api.Form) api.Form { f = mailing(f, "info@toto.com", "bouncing"); f.State = "bouncing"; return f }, "送信なし（不達）"},
-		{"bouncing to the login address", func(f api.Form) api.Form { f.State = "bouncing"; return f }, "送信なし（不達）"},
+		{"bouncing to the login address", func(f api.Form) api.Form { f.To.State, f.State = "bouncing", "bouncing"; return f }, "送信なし（不達）"},
 		{"not declared", func(f api.Form) api.Form { f.Declared, f.State = false, "not_declared"; return f }, "宣言なし"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

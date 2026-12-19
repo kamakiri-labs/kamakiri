@@ -302,16 +302,17 @@ func rowNotes(change *api.FormsChange, r blockRow, mailedAbove map[string]bool) 
 
 // confirmationLines are the lines for the confirmation mail the change
 // prompted to address, by the first entry for that address, compared byte for
-// byte. A failed mail, a status this CLI does not know and an address with no
-// entry have none, and the row then falls back to its state line. rowNotes
-// asks for them under a waiting row only.
+// byte. A failed mail, a mail dropped unsent, a status this CLI does not know
+// and an address with no entry have none, and the row then falls back to its
+// state line. rowNotes asks for them under a waiting row only.
 func confirmationLines(change *api.FormsChange, address string) []string {
 	at := slices.IndexFunc(change.Confirmations, func(c api.ChangeConfirmation) bool { return c.Address == address })
 	if at < 0 {
 		return nil
 	}
 	shown := OneLine(address)
-	switch change.Confirmations[at].Status {
+	entry := change.Confirmations[at]
+	switch entry.Status {
 	case "sent":
 		return []string{
 			i18n.Tf("forms.block_confirm_sent", shown),
@@ -321,7 +322,13 @@ func confirmationLines(change *api.FormsChange, address string) []string {
 	case "sending":
 		return []string{
 			i18n.Tf("forms.block_confirm_sending", shown),
+			OneADayLine(address),
 			i18n.Tf("forms.block_confirm_spam", shown),
+			i18n.Tf("forms.block_posts_stored", shown),
+		}
+	case "queued":
+		return []string{
+			QueuedLine(address, QueuedReason(entry.Reason, entry.NotBefore, address)),
 			i18n.Tf("forms.block_posts_stored", shown),
 		}
 	case "after_notice":

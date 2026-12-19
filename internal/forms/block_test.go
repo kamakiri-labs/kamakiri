@@ -196,6 +196,9 @@ func TestPrintBlockOutcomes(t *testing.T) {
 		list := contractExample()
 		list.Forms[0].State, list.Forms[0].To.State = contactState, contactState
 		list.Forms[1].State = newsletterState
+		if newsletterState == "bouncing" {
+			list.Forms[1].To.State = "bouncing"
+		}
 		list.Change.Added, list.Change.NoLongerDeclared = nil, nil
 		list.Change.DestinationChanged, list.Change.Confirmations = nil, nil
 		list.Change.Notice = nil
@@ -354,7 +357,11 @@ func oneForm(state string, confirmations ...api.ChangeConfirmation) *api.FormLis
 	}
 }
 
-const waitingStateLine = "    info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it.\n"
+const waitingStateLine = "    info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run `kamakiri email register info@toto.com` to follow it, with --resend if its link was lost.\n"
+
+// The line on the limit of one confirmation link a day per address, which
+// follows every line that says a link is being sent.
+const oneADayLine = "    An address receives at most one confirmation link a day, so if info@toto.com has already had one today, the link goes out after 00:00 JST.\n"
 
 func TestPrintBlockConfirmationStatuses(t *testing.T) {
 	const row = "Forms:\n  toto.com/contact  info@toto.com  waiting for confirmation\n"
@@ -368,11 +375,16 @@ func TestPrintBlockConfirmationStatuses(t *testing.T) {
 		{"sent", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "sent"}},
 			row + "    We sent a confirmation link to info@toto.com, from Kamakiri.\n" + spam + stored},
 		{"sending", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "sending"}},
-			row + "    We are sending a confirmation link to info@toto.com, from Kamakiri.\n" + spam + stored},
+			row + "    We are sending a confirmation link to info@toto.com, from Kamakiri.\n" + oneADayLine + spam + stored},
+		{"queued for the account's day", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "queued", Reason: "account_daily", NotBefore: "2026-11-25T15:00:00Z"}},
+			row + "    We will send a confirmation link to info@toto.com as soon as the limits on confirmation mails allow (this account has sent its 3 for today).\n" + stored},
+		{"queued for the address's unanswered mails", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "queued", Reason: "address_unanswered", NotBefore: "2026-12-30T05:00:00Z"}},
+			row + "    We will send a confirmation link to info@toto.com as soon as the limits on confirmation mails allow (info@toto.com has 3 unanswered confirmation mails from this account; the next can go out on 2026-12-30 at 14:00 JST, or as soon as it answers one).\n" + stored},
+		{"dropped unsent", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "dropped"}}, row + waitingStateLine},
 		{"after the notice", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "after_notice"}},
 			row + "    We will send a confirmation link to info@toto.com once the notice about this deploy has gone out to your login address.\n" + stored},
 		{"failed", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "failed"}}, row + waitingStateLine},
-		{"a status this CLI does not know", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "queued"}}, row + waitingStateLine},
+		{"a status this CLI does not know", []api.ChangeConfirmation{{Address: "info@toto.com", Status: "relayed"}}, row + waitingStateLine},
 		{"no entry", nil, row + waitingStateLine},
 		{"an entry for another address only", []api.ChangeConfirmation{{Address: "INFO@toto.com", Status: "sent"}}, row + waitingStateLine},
 		{"the first entry for the address decides", []api.ChangeConfirmation{
@@ -393,7 +405,7 @@ func TestPrintBlockConfirmationStatuses(t *testing.T) {
 // prints, since the change holds a confirmation.
 func TestPrintBlockConfirmationLinesOnlyUnderAWaitingRow(t *testing.T) {
 	const declinedLine = "    info@toto.com declined, so posts are stored but not mailed. Name another address in to= and deploy.\n"
-	const bouncingLine = "    Mail to info@toto.com bounced, so posts are stored but not mailed. Name another address in to= and deploy, or ask its owner to confirm from a confirmation mail we sent while its link still works.\n"
+	const bouncingLine = "    Mail to info@toto.com bounced, so posts are stored but not mailed. Run `kamakiri email register info@toto.com --resend` to send a new confirmation link, or name another address in to= and deploy.\n"
 	row := func(state string) string { return "Forms:\n  toto.com/contact  info@toto.com  " + state + "\n" }
 	for _, tc := range []struct {
 		name   string
@@ -407,6 +419,8 @@ func TestPrintBlockConfirmationLinesOnlyUnderAWaitingRow(t *testing.T) {
 		{"declined, sent", "declined", "sent", row("declined") + declinedLine},
 		{"declined, sending", "declined", "sending", row("declined") + declinedLine},
 		{"declined, after the notice", "declined", "after_notice", row("declined") + declinedLine},
+		{"ready, queued", "ready", "queued", row("ready")},
+		{"declined, queued", "declined", "queued", row("declined") + declinedLine},
 		{"bouncing, sent", "bouncing", "sent", row("not mailing (bouncing)") + bouncingLine},
 		{"a state this CLI does not know, sent", "paused", "sent", row("paused")},
 	} {
@@ -466,6 +480,28 @@ func TestPrintBlockTwoRowsSharingAnAddress(t *testing.T) {
 			"    Posts are stored meanwhile, and mailed once it confirms. Run `kamakiri email register info@toto.com` to follow it.\n"+
 			"  toto.com/support  info@toto.com  waiting for confirmation\n"+
 			"    Posts are stored meanwhile; see above.\n", "")
+	})
+	t.Run("a queued mail: the first row gets the lines, the second points at them", func(t *testing.T) {
+		list := twoFormsOneAddress("queued")
+		list.Change.Confirmations[0].Reason = "account_daily"
+		list.Change.Confirmations[0].NotBefore = "2026-11-25T15:00:00Z"
+		client := &fakeBlockClient{list: list, deploys: liveIs(blockDeployID)}
+		out, errOut := printBlock(t, client, DeployBlock)
+		assertOutputs(t, out, errOut, "Forms:\n"+
+			"  toto.com/contact  info@toto.com  waiting for confirmation\n"+
+			"    We will send a confirmation link to info@toto.com as soon as the limits on confirmation mails allow (this account has sent its 3 for today).\n"+
+			"    Posts are stored meanwhile, and mailed once it confirms. Run `kamakiri email register info@toto.com` to follow it.\n"+
+			"  toto.com/support  info@toto.com  waiting for confirmation\n"+
+			"    Posts are stored meanwhile; see above.\n", "")
+	})
+	t.Run("a dropped mail gives both rows their state line", func(t *testing.T) {
+		client := &fakeBlockClient{list: twoFormsOneAddress("dropped"), deploys: liveIs(blockDeployID)}
+		out, errOut := printBlock(t, client, DeployBlock)
+		assertOutputs(t, out, errOut, "Forms:\n"+
+			"  toto.com/contact  info@toto.com  waiting for confirmation\n"+
+			waitingStateLine+
+			"  toto.com/support  info@toto.com  waiting for confirmation\n"+
+			waitingStateLine, "")
 	})
 	t.Run("a failed mail gives both rows their state line", func(t *testing.T) {
 		client := &fakeBlockClient{list: twoFormsOneAddress("failed"), deploys: liveIs(blockDeployID)}
@@ -902,11 +938,21 @@ func TestPrintBlockInJapanese(t *testing.T) {
 			assertOutputs(t, out, errOut, "フォーム:\n"+
 				"  toto.com/contact  info@toto.com  確認待ち\n"+
 				"    Kamakiri から info@toto.com へ確認リンクを送信しています。\n"+
+				"    確認リンクは1つのアドレスにつき1日1通までのため、info@toto.com が本日すでに受け取っている場合、リンクは 00:00 JST 以降に送信されます。\n"+
 				"    届かない場合は、info@toto.com の持ち主に迷惑メールフォルダを確認してもらってください。\n"+
 				"    それまでの間、送信は保存され、確認されるとメールで届けられます。`kamakiri email register info@toto.com` を実行すると、確認を監視できます。\n"+
 				"! toto.com/old-contact は "+blockDeployID+" で宣言されていないため、送信を受け付けません。\n"+
 				tc.line, "")
 		}
+	})
+	t.Run("a queued mail", func(t *testing.T) {
+		list := oneForm("waiting", api.ChangeConfirmation{Address: "info@toto.com", Status: "queued", Reason: "address_unanswered", NotBefore: "2026-12-30T05:00:00Z"})
+		client := &fakeBlockClient{list: list, deploys: liveIs(blockDeployID)}
+		out, errOut := printBlock(t, client, DeployBlock)
+		assertOutputs(t, out, errOut, "フォーム:\n"+
+			"  toto.com/contact  info@toto.com  確認待ち\n"+
+			"    確認メールの送信制限の範囲内で送信できるようになり次第、info@toto.com へ確認リンクを送信します（info@toto.com にはこのアカウントからの未応答の確認メールが3通あるため、次の送信は 2026-12-30 14:00（JST）以降、またはいずれかに応答した時点になります）。\n"+
+			"    それまでの間、送信は保存され、確認されるとメールで届けられます。`kamakiri email register info@toto.com` を実行すると、確認を監視できます。\n", "")
 	})
 	t.Run("the reduced block", func(t *testing.T) {
 		client := &fakeBlockClient{list: contractExample(), deploys: liveIs(otherDeployID)}
@@ -924,4 +970,37 @@ func TestPrintBlockInJapanese(t *testing.T) {
 		out, errOut := printBlock(t, client, DeployBlock)
 		assertOutputs(t, out, errOut, "", "このサイトのフォームを読み込めませんでした（サイトのデプロイ一覧に公開中のデプロイがありません）。`kamakiri status` を実行して確認してください。\n")
 	})
+}
+
+// A queued mail's reason in words: the account's day without its time, the
+// address's unanswered mails with the time in JST to the minute, and anything
+// else as the code the server sent, under the display rule. Every address is
+// shown under the display rule.
+func TestQueuedReason(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		reason, notBefore, address string
+		want                       string
+	}{
+		{"the account's day", "account_daily", "2026-11-25T15:00:00Z", "info@toto.com", "this account has sent its 3 for today"},
+		{"the account's day, with no time", "account_daily", "", "info@toto.com", "this account has sent its 3 for today"},
+		{"the address's unanswered mails", "address_unanswered", "2026-12-30T05:00:00Z", "info@toto.com",
+			"info@toto.com has 3 unanswered confirmation mails from this account; the next can go out on 2026-12-30 at 14:00 JST, or as soon as it answers one"},
+		{"the address's unanswered mails, the seconds dropped", "address_unanswered", "2026-12-30T05:00:59Z", "info@toto.com",
+			"info@toto.com has 3 unanswered confirmation mails from this account; the next can go out on 2026-12-30 at 14:00 JST, or as soon as it answers one"},
+		{"the address's unanswered mails, across midnight in JST", "address_unanswered", "2026-12-30T15:30:00Z", "info@toto.com",
+			"info@toto.com has 3 unanswered confirmation mails from this account; the next can go out on 2026-12-31 at 00:30 JST, or as soon as it answers one"},
+		{"an address to escape", "address_unanswered", "2026-12-30T05:00:00Z", "in\x1b[2Jfo@toto.com",
+			"in\\x1B[2Jfo@toto.com has 3 unanswered confirmation mails from this account; the next can go out on 2026-12-30 at 14:00 JST, or as soon as it answers one"},
+		{"the address's unanswered mails, with no time", "address_unanswered", "", "info@toto.com", "address_unanswered"},
+		{"the address's unanswered mails, with a time that does not parse", "address_unanswered", "soon", "info@toto.com", "address_unanswered"},
+		{"a reason this CLI does not know", "site_hourly", "2026-12-30T05:00:00Z", "info@toto.com", "site_hourly"},
+		{"a reason to escape", "odd\x1b[0m", "", "info@toto.com", "odd\\x1B[0m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := QueuedReason(tc.reason, tc.notBefore, tc.address); got != tc.want {
+				t.Errorf("QueuedReason(%q, %q, %q) = %q, want %q", tc.reason, tc.notBefore, tc.address, got, tc.want)
+			}
+		})
+	}
 }

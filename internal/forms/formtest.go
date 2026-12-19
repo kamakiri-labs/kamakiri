@@ -473,17 +473,28 @@ func (r *formTestRun) judge(test *api.FormTest, post postResult) error {
 		}
 		fmt.Fprintln(r.out, i18n.Tf("forms.test_failed", got, r.label))
 	case "expired":
-		fmt.Fprintln(r.out, i18n.Tf("forms.test_did_not_reach", answerText(post)))
+		fmt.Fprintln(r.out, r.unreadLine(post))
 	default:
 		// Still issued, or a state this CLI does not know, which reads as
 		// issued: nothing reached the forms.
 		if post.answered && post.status >= 500 && post.status <= 599 {
 			fmt.Fprintln(r.out, i18n.Tf("forms.test_answered_5xx", post.status, r.label, OneLine(r.form.ID)))
 		} else {
-			fmt.Fprintln(r.out, i18n.Tf("forms.test_did_not_reach", answerText(post)))
+			fmt.Fprintln(r.out, r.unreadLine(post))
 		}
 	}
 	return ErrReported
+}
+
+// unreadLine words a post that never became a stored or refused test. A 429
+// is named as such, since it can come from a limit in front of the site or
+// from ours refusing the test lookup, and the CLI cannot tell which. Any other
+// answer, or none, reads as lost on the way.
+func (r *formTestRun) unreadLine(post postResult) string {
+	if post.answered && post.status == http.StatusTooManyRequests {
+		return i18n.T("forms.test_answered_429")
+	}
+	return i18n.Tf("forms.test_did_not_reach", answerText(post))
 }
 
 // answerText is what the post got, as the did-not-reach line names it.

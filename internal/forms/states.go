@@ -1,6 +1,8 @@
 package forms
 
 import (
+	"time"
+
 	"github.com/kamakiri-labs/kamakiri/internal/api"
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
 )
@@ -53,6 +55,57 @@ func stateLine(form api.Form) (string, bool) {
 		return i18n.Tf("forms.state_line_not_declared", OneLine(form.Site.Label)), true
 	}
 	return "", false
+}
+
+// QueuedReason words why a confirmation mail to address is queued, from the
+// reason and the not_before time the server gives a queued mail. The
+// account's day is worded without its time, which is always the next 00:00
+// JST; the address's unanswered mails give theirs in JST to the minute. A
+// reason this CLI does not know, and an address_unanswered whose time is
+// missing or does not parse, read as the reason's code, so a newer server's
+// reason is shown rather than hidden. The address and the code go through
+// OneLine.
+func QueuedReason(reason, notBefore, address string) string {
+	switch reason {
+	case "account_daily":
+		return i18n.T("forms.queue_reason_account_daily")
+	case "address_unanswered":
+		if at, ok := TimeInJST(&notBefore); ok {
+			return i18n.Tf("forms.queue_reason_address_unanswered", OneLine(address), at)
+		}
+	}
+	return OneLine(reason)
+}
+
+// TimeInJST renders an RFC 3339 server time in JST to the minute, the seconds
+// dropped, and reports false for a time that is null or does not parse.
+func TimeInJST(iso *string) (string, bool) {
+	if iso == nil {
+		return "", false
+	}
+	t, err := time.Parse(time.RFC3339, *iso)
+	if err != nil {
+		return "", false
+	}
+	t = t.In(jst)
+	return i18n.Tf("email.time_jst", t.Format("2006-01-02"), t.Format("15:04")), true
+}
+
+// QueuedLine is the line that says a confirmation mail to address is queued,
+// with its reason already worded by QueuedReason. The Forms block and `email
+// register` print the same line.
+func QueuedLine(address, reason string) string {
+	return i18n.Tf("forms.confirm_queued", OneLine(address), reason)
+}
+
+// OneADayLine is the line on the limit of one confirmation link a day per
+// address. It follows every line that says a confirmation link to address is
+// being sent, other than a wait's frame: a mail held back only by that limit,
+// which counts every account's mails, is shown as being sent, so that nothing
+// shown says whether another account mailed the address today, and this line
+// is true either way.
+func OneADayLine(address string) string {
+	return i18n.Tf("forms.confirm_one_a_day", OneLine(address))
 }
 
 // inlineStateLine is stateLine's line in the form that reads on after a

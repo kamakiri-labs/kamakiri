@@ -327,6 +327,32 @@ func TestRollbackPlatformBudgetExhausted(t *testing.T) {
 	}
 }
 
+// A rollback to a deploy whose _forms declares more forms than the site may have
+// is refused with a message naming the site and the cap, which only the server
+// holds, so the rollback reports it as it is.
+func TestRollbackFormsCapRefusal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	setupCredentials(t)
+	setupProject(t)
+
+	const serverMsg = "too many forms: toto.com can have at most 5, and the deploy you are rolling back to declares 7 in its _forms. Deploy its files again with 2 removed."
+	client := &mockClient{
+		rollbackFn: func(_, _ string) (*api.DeployResult, error) {
+			return nil, &api.ErrorResponse{Code: "form_limit_reached", Message: serverMsg}
+		},
+		getSiteFn: flunkGetSite(t),
+	}
+
+	var out bytes.Buffer
+	err := Run(client, "20260401-100000-000", false, &out, io.Discard)
+	if err == nil || err.Error() != serverMsg {
+		t.Errorf("error = %v, want the server message %q", err, serverMsg)
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout = %q, want nothing", out.String())
+	}
+}
+
 // A deploy that is already live must not enter the wait: with nothing enqueued,
 // the wait would settle on an unrelated earlier reconcile and report success for
 // work that never ran.

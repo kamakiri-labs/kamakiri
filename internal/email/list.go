@@ -72,9 +72,9 @@ func List(client APIClient, out io.Writer, now time.Time) error {
 }
 
 // stateWord is an address's state in the words the email commands show it in.
-// A login address that bounces, and a waiting address whose links have ended,
-// each read as a word of their own. A state this CLI does not know is shown as
-// the server sent it.
+// A login address that bounces, a waiting address whose links have ended and
+// a waiting address whose mail is queued each read as a word of their own. A
+// state this CLI does not know is shown as the server sent it.
 func stateWord(e api.Email, now time.Time) string {
 	switch e.State {
 	case "login_address":
@@ -82,6 +82,9 @@ func stateWord(e api.Email, now time.Time) string {
 	case "waiting":
 		if linksEnded(e.Confirmation, now) {
 			return i18n.T("email.state_waiting_link_expired")
+		}
+		if c := e.Confirmation; c != nil && c.Pending != nil && *c.Pending == "queued" {
+			return i18n.T("email.state_waiting_mail_queued")
 		}
 		return i18n.T("email.state_waiting")
 	case "confirmed":
@@ -99,19 +102,18 @@ func stateWord(e api.Email, now time.Time) string {
 
 // linksEnded reports whether an address's confirm and decline links have
 // stopped working with no new confirmation mail on its way: the time they work
-// until is not after now. A time that does not parse reports false, so the
-// address reads as plainly waiting rather than as something it may not be.
-// The judgment uses this machine's clock, so a clock that is off moves the
-// moment by as much, which is small against the links' lifetime of days.
+// until is not after now. The time is read only when nothing is pending, since
+// the server gives none while a mail is on its way. A time that does not parse
+// reports false, so the address reads as plainly waiting rather than as
+// something it may not be. The judgment uses this machine's clock, so a clock
+// that is off moves the moment by as much, which is small against the links'
+// lifetime of days.
 func linksEnded(c *api.EmailConfirmation, now time.Time) bool {
-	if c == nil || c.Pending != nil || c.LinkExpiresAt == nil {
+	if c == nil || c.Pending != nil {
 		return false
 	}
-	expires, err := time.Parse(time.RFC3339, *c.LinkExpiresAt)
-	if err != nil {
-		return false
-	}
-	return !expires.After(now)
+	expires, ok := parseTime(c.LinkExpiresAt)
+	return ok && !expires.After(now)
 }
 
 // usedBy is the USED BY cell: the labels of the forms that mail an address,

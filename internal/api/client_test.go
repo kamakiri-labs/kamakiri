@@ -687,6 +687,51 @@ func TestDeployForbidden(t *testing.T) {
 	}
 }
 
+// The forms cap refusal names the site and the cap, which only the server
+// holds, so a 403 form_limit_reached to a deploy or a rollback reaches the user
+// as the server's message, untouched by MapError.
+func TestFormLimitReachedKeepsTheServerMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+		call func(*Client) error
+	}{
+		{"deploy",
+			"too many forms: toto.com can have at most 5, and this deploy's _forms declares 7. Remove 2 and deploy again.",
+			func(c *Client) error {
+				_, err := c.Deploy([]byte(`{"id":"site123"}`), strings.NewReader("data"))
+				return err
+			}},
+		{"rollback",
+			"too many forms: toto.com can have at most 5, and the deploy you are rolling back to declares 7 in its _forms. Deploy its files again with 2 removed.",
+			func(c *Client) error {
+				_, err := c.Rollback("site123", "20260401-100000-000")
+				return err
+			}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(403)
+				json.NewEncoder(w).Encode(ErrorResponse{Code: "form_limit_reached", Message: tc.msg})
+			}))
+			defer server.Close()
+
+			client := &Client{BaseURL: server.URL, APIKey: "kk_live_test", HTTPClient: http.DefaultClient}
+			err := tc.call(client)
+			var apiErr *ErrorResponse
+			if !errors.As(err, &apiErr) || apiErr.Code != "form_limit_reached" {
+				t.Fatalf("error = %#v, want an *ErrorResponse with code form_limit_reached", err)
+			}
+			if got := MapError(err).Error(); got != tc.msg {
+				t.Errorf("MapError() = %q, want the server message %q", got, tc.msg)
+			}
+		})
+	}
+}
+
 func TestSetCanonicalSuccess(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PUT" {
@@ -1313,6 +1358,22 @@ func TestMapErrorEmailRateLimited(t *testing.T) {
 		if other := MapError(&ErrorResponse{Code: code, Message: "raw"}).Error(); other == got {
 			t.Errorf("MapError(%s) = %q, the same line as email_rate_limited", code, other)
 		}
+	}
+}
+
+// A full confirmation queue is worded by the catalog, never by the server's
+// message, and differs from the registration flood's line.
+func TestMapErrorConfirmationQueueFull(t *testing.T) {
+	got := MapError(&ErrorResponse{Code: "confirmation_queue_full", Message: "SERVER WORDS"}).Error()
+	want := "this account already has 10 confirmation mails waiting to go out. Wait until some have gone out, then try again"
+	if got != want {
+		t.Errorf("MapError(confirmation_queue_full) = %q, want %q", got, want)
+	}
+
+	renderIn(t, "ja")
+	got = MapError(&ErrorResponse{Code: "confirmation_queue_full", Message: "SERVER WORDS"}).Error()
+	if want := "このアカウントには送信待ちの確認メールがすでに10通あります。いくつか送信されるまで待ってから、もう一度お試しください"; got != want {
+		t.Errorf("MapError(confirmation_queue_full) in Japanese = %q, want %q", got, want)
 	}
 }
 
@@ -4396,7 +4457,7 @@ func TestRegisterEmailDecodesAPendingConfirmationMail(t *testing.T) {
 					`"link_expires_at":"2026-12-02T01:15:09Z","pending":"`+pending+`"},"forms":[]},`+
 					`"registered":false,"confirmation":"none"}`)
 
-			reg, err := NewClient(base).RegisterEmail("info@toto.com")
+			reg, err := NewClient(base).RegisterEmail("info@toto.com", false)
 			if err != nil {
 				t.Fatalf("RegisterEmail() error = %v", err)
 			}
@@ -4410,14 +4471,14 @@ func TestRegisterEmailDecodesAPendingConfirmationMail(t *testing.T) {
 }
 
 // The registration posts the address as given, in a JSON body, so a `+` and an
-// `&` in it reach the server intact, and decodes the address's rendering and
-// what the request did.
+// `&` in it reach the server intact, with resend false as a JSON boolean, and
+// decodes the address's rendering and what the request did.
 func TestRegisterEmailPostsTheAddressAndDecodesTheAnswer(t *testing.T) {
 	const address = "a+b&c@x.org"
 	base, got := formTestServer(t, 200, nil,
 		`{"email":`+emailJSON+`,"registered":true,"confirmation":"sending"}`)
 
-	reg, err := NewClient(base).RegisterEmail(address)
+	reg, err := NewClient(base).RegisterEmail(address, false)
 	if err != nil {
 		t.Fatalf("RegisterEmail() error = %v", err)
 	}
@@ -4432,7 +4493,7 @@ func TestRegisterEmailPostsTheAddressAndDecodesTheAnswer(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &sent); err != nil {
 		t.Fatalf("body %q is not JSON: %v", body, err)
 	}
-	if want := map[string]any{"address": address}; !reflect.DeepEqual(sent, want) {
+	if want := map[string]any{"address": address, "resend": false}; !reflect.DeepEqual(sent, want) {
 		t.Errorf("body = %v, want %v", sent, want)
 	}
 
@@ -4453,13 +4514,82 @@ func TestRegisterEmailPostsTheAddressAndDecodesTheAnswer(t *testing.T) {
 	}
 }
 
+// resend true reaches the server as the JSON boolean true, beside the address.
+func TestRegisterEmailSendsResend(t *testing.T) {
+	base, got := formTestServer(t, 200, nil,
+		`{"email":`+emailJSON+`,"registered":false,"confirmation":"sending"}`)
+
+	if _, err := NewClient(base).RegisterEmail("info@toto.com", true); err != nil {
+		t.Fatalf("RegisterEmail() error = %v", err)
+	}
+	_, body, _ := got()
+	if want := `{"address":"info@toto.com","resend":true}`; body != want {
+		t.Errorf("body = %s, want %s", body, want)
+	}
+}
+
+// A queued mail decodes with its reason, its time and whether the account
+// asked for it, beside the time of the last bounce; the answer's confirmation
+// says queued.
+func TestRegisterEmailDecodesAQueuedConfirmationMail(t *testing.T) {
+	base, _ := formTestServer(t, 200, nil,
+		`{"email":{"address":"info@toto.com","login_address":false,"state":"bouncing",`+
+			`"registered_at":"2026-11-25T01:15:09Z","confirmation":{"last_sent_at":"2026-11-25T01:15:10Z",`+
+			`"last_bounced_at":"2026-11-25T01:20:00Z","link_expires_at":null,"pending":"queued",`+
+			`"queued":{"reason":"address_unanswered","not_before":"2026-12-30T05:00:00Z","asked":true}},"forms":[]},`+
+			`"registered":false,"confirmation":"queued"}`)
+
+	reg, err := NewClient(base).RegisterEmail("info@toto.com", true)
+	if err != nil {
+		t.Fatalf("RegisterEmail() error = %v", err)
+	}
+	lastSent, bounced, pending := "2026-11-25T01:15:10Z", "2026-11-25T01:20:00Z", "queued"
+	want := EmailConfirmation{
+		LastSentAt:    &lastSent,
+		LastBouncedAt: &bounced,
+		Pending:       &pending,
+		Queued:        &EmailQueued{Reason: "address_unanswered", NotBefore: "2026-12-30T05:00:00Z", Asked: true},
+	}
+	if reg.Email.Confirmation == nil || !reflect.DeepEqual(*reg.Email.Confirmation, want) {
+		t.Errorf("Email.Confirmation = %+v, want %+v", reg.Email.Confirmation, want)
+	}
+	if reg.Confirmation != "queued" {
+		t.Errorf("Confirmation = %q, want queued", reg.Confirmation)
+	}
+}
+
+// A change's queued confirmation mail decodes its reason and its time, and an
+// entry with neither encodes without them, as the wire leaves them out.
+func TestChangeConfirmationDecodesAQueuedMail(t *testing.T) {
+	var got []ChangeConfirmation
+	err := json.Unmarshal([]byte(`[{"address":"info@toto.com","status":"queued","reason":"account_daily","not_before":"2026-12-13T15:00:00Z"},`+
+		`{"address":"sales@toto.com","status":"dropped"}]`), &got)
+	if err != nil {
+		t.Fatalf("decoding: %v", err)
+	}
+	want := []ChangeConfirmation{
+		{Address: "info@toto.com", Status: "queued", Reason: "account_daily", NotBefore: "2026-12-13T15:00:00Z"},
+		{Address: "sales@toto.com", Status: "dropped"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("decoded %+v, want %+v", got, want)
+	}
+	encoded, err := json.Marshal(got[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"address":"sales@toto.com","status":"dropped"}`; string(encoded) != want {
+		t.Errorf("encoded %s, want %s", encoded, want)
+	}
+}
+
 // The login address answers with its own rendering, which carries no
 // confirmation, and registers nothing.
 func TestRegisterEmailDecodesTheLoginAddressAnswer(t *testing.T) {
 	base, _ := formTestServer(t, 200, nil,
 		`{"email":`+loginEmailJSON+`,"registered":false,"confirmation":"none"}`)
 
-	reg, err := NewClient(base).RegisterEmail("you@example.com")
+	reg, err := NewClient(base).RegisterEmail("you@example.com", false)
 	if err != nil {
 		t.Fatalf("RegisterEmail() error = %v", err)
 	}
@@ -4481,7 +4611,7 @@ func TestRegisterEmailRefusalIsAnErrorResponse(t *testing.T) {
 	base, _ := formTestServer(t, 409, nil,
 		`{"code":"email_declined","message":"info@toto.com declined mail from Kamakiri forms."}`)
 
-	reg, err := NewClient(base).RegisterEmail("info@toto.com")
+	reg, err := NewClient(base).RegisterEmail("info@toto.com", false)
 	var apiErr *ErrorResponse
 	if !errors.As(err, &apiErr) || apiErr.Code != "email_declined" {
 		t.Fatalf("RegisterEmail() = %+v, %v; want an ErrorResponse with code email_declined", reg, err)

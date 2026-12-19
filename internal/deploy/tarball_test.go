@@ -552,9 +552,9 @@ func lowerMaxLinkedDirs(t *testing.T, n int) {
 	t.Cleanup(func() { maxLinkedDirs = saved })
 }
 
-// loopLine and fanoutLine are the two directory-link refusals in full, written
-// out rather than looked up so that a change to the catalog's wording fails
-// here. Create names a link with the platform's separator.
+// loopLine, fanoutLine, pathTooLongLine and danglingLine are link refusals in
+// full, written out rather than looked up so that a change to the catalog's
+// wording fails here. Create names a link with the platform's separator.
 func loopLine(link string) string {
 	return fmt.Sprintf("symlink %s leads back to a directory already being packed, so packing would never end. Remove the link or point it elsewhere and try again", filepath.FromSlash(link))
 }
@@ -565,6 +565,10 @@ func fanoutLine(limit int, link string) string {
 
 func pathTooLongLine(link string) string {
 	return fmt.Sprintf("symlink %s leads to a packed path longer than 4,096 bytes. Link a shallower directory, or shorten the names below the link, and try again", filepath.FromSlash(link))
+}
+
+func danglingLine(link string) string {
+	return fmt.Sprintf("symlink %s points at something that does not exist. Remove the link, or point it at a file or directory inside the deployed directory, and try again", filepath.FromSlash(link))
 }
 
 // createError runs Create on dir, expecting it to fail, and returns the error.
@@ -656,6 +660,114 @@ func TestCreateRefusesACycleClosedByAPlainDirectory(t *testing.T) {
 
 	if err := createError(t, dir); err.Error() != loopLine("x/y") {
 		t.Errorf("Create() error = %q, want %q", err, loopLine("x/y"))
+	}
+}
+
+func TestCreateRefusesALinkThatLeadsNowhere(t *testing.T) {
+	t.Run("at the top", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"index.html": "hi"})
+		symlinkOrSkip(t, dir, "old.html", "gone.html")
+
+		if err := createError(t, dir); err.Error() != danglingLine("old.html") {
+			t.Errorf("Create() error = %q, want %q", err, danglingLine("old.html"))
+		}
+	})
+
+	t.Run("inside a subdirectory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"docs/index.html": "docs"})
+		symlinkOrSkip(t, dir, "docs/old.html", "gone.html")
+
+		if err := createError(t, dir); err.Error() != danglingLine("docs/old.html") {
+			t.Errorf("Create() error = %q, want %q", err, danglingLine("docs/old.html"))
+		}
+	})
+
+	// linked sorts before shared, so the walk meets the dead link through the
+	// directory link first and names it by that path.
+	t.Run("below a followed directory link", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"shared/index.html": "shared"})
+		symlinkOrSkip(t, dir, "shared/old.html", "gone.html")
+		symlinkOrSkip(t, dir, "linked", "shared")
+
+		if err := createError(t, dir); err.Error() != danglingLine("linked/old.html") {
+			t.Errorf("Create() error = %q, want %q", err, danglingLine("linked/old.html"))
+		}
+	})
+
+	t.Run("a link to a link whose target is missing", func(t *testing.T) {
+		dir := t.TempDir()
+		symlinkOrSkip(t, dir, "a", "b")
+		symlinkOrSkip(t, dir, "b", "gone")
+
+		if err := createError(t, dir); err.Error() != danglingLine("a") {
+			t.Errorf("Create() error = %q, want %q", err, danglingLine("a"))
+		}
+	})
+
+	t.Run("a link through a regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"index.html": "hi"})
+		symlinkOrSkip(t, dir, "x", "index.html/sub")
+
+		if err := createError(t, dir); err.Error() != danglingLine("x") {
+			t.Errorf("Create() error = %q, want %q", err, danglingLine("x"))
+		}
+	})
+
+	t.Run("inside the root .well-known directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"index.html": "hi", ".well-known/security.txt": "contact"})
+		symlinkOrSkip(t, dir, ".well-known/old.txt", "gone.txt")
+
+		if err := createError(t, dir); err.Error() != danglingLine(".well-known/old.txt") {
+			t.Errorf("Create() error = %q, want %q", err, danglingLine(".well-known/old.txt"))
+		}
+	})
+}
+
+// A plain file that vanishes between the directory read and its resolution is
+// not a link, so it keeps the resolve failure rather than the dangling line.
+func TestCreateReportsAVanishedFileAsAResolveFailure(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"a.html": "a", "b.html": "b"})
+	ran := swapBeforeOpen(t, dir, "a.html", func() {
+		mustSucceed(t, os.Remove(filepath.Join(dir, "b.html")))
+	})
+
+	_, _, err := Create(dir, MaxTotalSize)
+	if err == nil {
+		t.Fatal("Create() error = nil, want a refusal")
+	}
+	if !ran() {
+		t.Fatalf("Create() error = %v before the removal ran", err)
+	}
+	resolvedDir, evalErr := filepath.EvalSymlinks(dir)
+	if evalErr != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", dir, evalErr)
+	}
+	want := "resolve symlink b.html: " + resolveError(t, filepath.Join(resolvedDir, "b.html")).Error()
+	if err.Error() != want {
+		t.Errorf("Create() error = %q, want %q", err, want)
+	}
+}
+
+// A cycle of file links fails to resolve for a reason other than a missing
+// target, so it keeps the resolve failure and the system's error.
+func TestCreateRefusesACycleOfFileLinksAsAResolveFailure(t *testing.T) {
+	dir := t.TempDir()
+	symlinkOrSkip(t, dir, "a", "b")
+	symlinkOrSkip(t, dir, "b", "a")
+
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", dir, err)
+	}
+	want := "resolve symlink a: " + resolveError(t, filepath.Join(resolvedDir, "a")).Error()
+	if err := createError(t, dir); err.Error() != want {
+		t.Errorf("Create() error = %q, want %q", err, want)
 	}
 }
 

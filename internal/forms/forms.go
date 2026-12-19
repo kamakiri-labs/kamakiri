@@ -66,12 +66,10 @@ const (
 	valueMarker = "  > "
 )
 
-var jst = time.FixedZone("JST", 9*60*60)
-
-// JST returns the zone every time the forms and email commands show is in,
+// jst is the zone every time the forms and email commands show is in,
 // whatever the machine's own zone: the forms' days and limits are counted in
-// JST. The zone itself is unexported so no other package can replace it.
-func JST() *time.Location { return jst }
+// JST.
+var jst = time.FixedZone("JST", 9*60*60)
 
 // maxSiteBytes is the longest site the server looks up, in bytes, the longest
 // host name. A longer one is refused here with the line for a site that
@@ -249,9 +247,9 @@ func acceptsFrom(hosts []string) string {
 }
 
 // stored is the Stored row: the stored submissions, the count in each mail
-// state other than mailed that holds any, and the honeypot hits. The waiting
-// ones that wait for a deploy's account notice are counted apart from the
-// other waiting ones.
+// state other than mailed that holds any, and the honeypot hits, named only
+// when there are any. The waiting ones that wait for a deploy's account notice
+// are counted apart from the other waiting ones.
 func stored(s api.FormStored) string {
 	text := i18n.Tf("forms.stored_submissions_many", s.Total)
 	if s.Total == 1 {
@@ -277,6 +275,9 @@ func stored(s api.FormStored) string {
 		text = i18n.Tf("forms.stored_mail_states", text, strings.Join(states, i18n.T("common.list_separator")))
 	}
 
+	if s.Honeypot == 0 {
+		return text
+	}
 	if s.Honeypot == 1 {
 		return i18n.Tf("forms.stored_honeypot_one", text, s.Honeypot)
 	}

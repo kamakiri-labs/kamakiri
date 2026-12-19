@@ -13,5 +13,5 @@ import "github.com/kamakiri-labs/kamakiri/internal/api"
 // APIClient is the API surface the email commands need.
 type APIClient interface {
 	ListEmails(address string) ([]api.Email, error)
-	RegisterEmail(address string) (*api.EmailRegistration, error)
+	RegisterEmail(address string, resend bool) (*api.EmailRegistration, error)
 }

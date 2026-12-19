@@ -801,20 +801,24 @@ func (a *app) runEmailList(client *api.Client, args []string) {
 	}
 }
 
-// runEmailRegister parses `kamakiri email register <address> [--no-wait]`.
-// The switch is read in any position and refused with a value. Any other
-// argument starting with `--` is refused, so a mistyped `--name=value` is
-// echoed cut to its name. An argument starting with a single `-` is the
-// address when it holds `@`, since an address may start with `-` and no flag
-// of the command holds `@`; without one it is refused. The address is handed
-// over as given: the email package judges it before anything is sent.
+// runEmailRegister parses `kamakiri email register <address> [--resend]
+// [--no-wait]`. Each switch is read in any position and refused with a
+// value. Any other argument starting with `--` is refused, so a mistyped
+// `--name=value` is echoed cut to its name. An argument starting with a
+// single `-` is the address when it holds `@`, since an address may start
+// with `-` and no flag of the command holds `@`; without one it is refused.
+// The address is handed over as given: the email package judges it before
+// anything is sent.
 func (a *app) runEmailRegister(client *api.Client, args []string) {
 	usage := i18n.T("cmd.usage_email_register")
 	var address string
-	var addressGiven, noWait bool
+	var addressGiven, resend, noWait bool
 	for _, arg := range args {
 		name, _, hasValue := cliflags.SplitArg(arg)
 		switch {
+		case name == "--resend":
+			a.requireNoValueOrExit(name, hasValue)
+			resend = true
 		case name == "--no-wait":
 			a.requireNoValueOrExit(name, hasValue)
 			noWait = true
@@ -833,7 +837,7 @@ func (a *app) runEmailRegister(client *api.Client, args []string) {
 	if address == "" {
 		a.usageExit(usage)
 	}
-	err := email.Register(client, address, noWait, a.stdout)
+	err := email.Register(client, address, resend, noWait, a.stdout)
 	code, echo := emailExitCode(err)
 	if echo {
 		fmt.Fprintln(a.stderr, err)

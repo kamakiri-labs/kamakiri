@@ -62,7 +62,7 @@ func (s *script) ListEmails(address string) ([]api.Email, error) {
 	return a.emails, a.err
 }
 
-func (s *script) RegisterEmail(string) (*api.EmailRegistration, error) {
+func (s *script) RegisterEmail(string, bool) (*api.EmailRegistration, error) {
 	s.t.Fatal("the watch called RegisterEmail; it only reads")
 	return nil, nil
 }
@@ -147,8 +147,8 @@ const (
 	confirmedLines = "✓ confirmed: info@example.org\n" +
 		"Forms whose to= names info@example.org now mail it.\n"
 	declinedLine = "✗ info@example.org declined. Name another address in to=.\n"
-	bouncedLine  = "✗ the confirmation mail to info@example.org bounced. Check the address, and name another in to= if it is wrong.\n"
-	notSentLine  = "✗ the confirmation link to info@example.org could not be sent. Run `kamakiri email register info@example.org` again to send a new one.\n"
+	bouncedLine  = "✗ the confirmation mail to info@example.org bounced. Check the address, and name another in to= if it is wrong; if it is right, run this again with --resend later.\n"
+	notSentLine  = "✗ the confirmation link to info@example.org could not be sent. Run `kamakiri email register info@example.org --resend` to send a new one.\n"
 	expiredLine  = "✗ the confirmation link to info@example.org expired without a click. Run `kamakiri email register info@example.org` again to send a new one.\n"
 	stoppedLine  = "Stopped watching. The registration stands; run `kamakiri email register info@example.org` again to resume.\n"
 	failedLine   = "  (status fetch failed: connection refused)\n"
@@ -160,6 +160,10 @@ func sendingFrame(elapsed string) string {
 
 func noticeFrame(elapsed string) string {
 	return "  ⧗ the confirmation link to info@example.org waits for a deploy notice to go out first… still monitoring (" + elapsed + " elapsed).\n"
+}
+
+func queuedFrame(reason, elapsed string) string {
+	return "  ⧗ the confirmation link to info@example.org is queued (" + reason + ")… still monitoring (" + elapsed + " elapsed).\n"
 }
 
 func waitingFrame(elapsed string) string {
@@ -214,18 +218,156 @@ func TestWatchFromAWaitingAddressEndsWhenItBounces(t *testing.T) {
 	checkOutput(t, out, bouncedLine)
 }
 
-// A wait that began on a bouncing address waits through it: the owner's click
-// on a link already sent clears the bounce.
+// A wait that began on a bouncing address waits through a bounce older than
+// the last mail, or none: the owner's click on a link already sent clears it.
 func TestWatchFromABouncingAddressWaitsThroughTheBounce(t *testing.T) {
-	start := entry("bouncing", conf(sentBefore, linksLive, ""))
+	for name, bouncedAt := range map[string]string{"no bounce": "", "a bounce before the last mail": "2026-11-26T02:00:00Z", "a bounce time that does not parse": "lately"} {
+		t.Run(name, func(t *testing.T) {
+			c := func() *api.EmailConfirmation {
+				c := conf(sentBefore, linksLive, "")
+				if bouncedAt != "" {
+					c.LastBouncedAt = ptr(bouncedAt)
+				}
+				return c
+			}
+			start := entry("bouncing", c())
+			out, err := watchRunning(t, start, poll("bouncing", c()), poll("bouncing", c()), confirmedPoll())
+			if err != nil {
+				t.Errorf("watch() error = %v, want nil", err)
+			}
+			checkOutput(t, out, waitingFrame(soon)+waitingFrame(soon)+confirmedLines)
+		})
+	}
+}
+
+// bouncedConf is c with its last bounce at bouncedAt.
+func bouncedConf(c *api.EmailConfirmation, bouncedAt string) *api.EmailConfirmation {
+	c.LastBouncedAt = ptr(bouncedAt)
+	return c
+}
+
+// A wait that began on a bouncing address ends on a bounce once its followed
+// mail is known handed over and the last bounce is later than the last mail:
+// the mail it follows, or the one it found already sent, bounced.
+func TestWatchFromABouncingAddressEndsOnABounceAfterTheLastMail(t *testing.T) {
+	const bouncedLater = "2026-11-26T03:02:00Z"
+	t.Run("a followed mail handed over, then bounced", func(t *testing.T) {
+		start := entry("bouncing", bouncedConf(conf(sentBefore, "", "sending"), "2026-11-26T02:00:00Z"))
+		out, err := watchRunning(t, start,
+			poll("bouncing", bouncedConf(conf(sentBefore, "", "sending"), "2026-11-26T02:00:00Z")),
+			poll("bouncing", bouncedConf(conf(sentDuring, linksLive, ""), "2026-11-26T02:00:00Z")),
+			poll("bouncing", bouncedConf(conf(sentDuring, linksLive, ""), bouncedLater)))
+		checkErr(t, err, ErrReported)
+		checkOutput(t, out, sendingFrame(soon)+waitingFrame(soon)+bouncedLine)
+	})
+	t.Run("a mail already sent, then bounced", func(t *testing.T) {
+		start := entry("bouncing", conf(sentBefore, linksLive, ""))
+		out, err := watchRunning(t, start, poll("bouncing", bouncedConf(conf(sentBefore, linksLive, ""), bouncedLater)))
+		checkErr(t, err, ErrReported)
+		checkOutput(t, out, bouncedLine)
+	})
+	t.Run("a bounce after the last mail ends on the bounce before the links' end", func(t *testing.T) {
+		start := entry("bouncing", conf(sentBefore, linksGone, ""))
+		out, err := watchRunning(t, start, poll("bouncing", bouncedConf(conf(sentBefore, linksGone, ""), bouncedLater)))
+		checkErr(t, err, ErrReported)
+		checkOutput(t, out, bouncedLine)
+	})
+	t.Run("a bounce and no mail ever sent reads as a bounce after the last mail", func(t *testing.T) {
+		start := entry("bouncing", conf("", linksLive, ""))
+		out, err := watchRunning(t, start, poll("bouncing", bouncedConf(conf("", linksLive, ""), bouncedLater)))
+		checkErr(t, err, ErrReported)
+		checkOutput(t, out, bouncedLine)
+	})
+	t.Run("a bounce at the very time of the last mail is not after it", func(t *testing.T) {
+		start := entry("bouncing", conf(sentBefore, linksLive, ""))
+		out, err := watchRunning(t, start, poll("bouncing", bouncedConf(conf(sentBefore, linksLive, ""), sentBefore)), confirmedPoll())
+		if err != nil {
+			t.Errorf("watch() error = %v, want nil", err)
+		}
+		checkOutput(t, out, waitingFrame(soon)+confirmedLines)
+	})
+}
+
+// No bounce end is judged while a mail is on its way, or while the two polls
+// that tell whether a followed mail was handed over are still out: a later
+// bounce then belongs to an earlier mail.
+func TestWatchFromABouncingAddressJudgesNoBounceWhileAMailIsOnItsWay(t *testing.T) {
+	const bouncedLater = "2026-11-26T03:02:00Z"
+	t.Run("a mail pending", func(t *testing.T) {
+		start := entry("bouncing", conf(sentBefore, "", "sending"))
+		out, err := watchRunning(t, start,
+			poll("bouncing", bouncedConf(conf(sentBefore, "", "sending"), bouncedLater)),
+			poll("bouncing", bouncedConf(queuedConf(sentBefore, dailyQueue), bouncedLater)),
+			confirmedPoll())
+		if err != nil {
+			t.Errorf("watch() error = %v, want nil", err)
+		}
+		checkOutput(t, out, sendingFrame(soon)+queuedFrame(dailyReason, soon)+confirmedLines)
+	})
+	t.Run("a followed mail not yet seen handed over", func(t *testing.T) {
+		start := entry("bouncing", conf(sentBefore, "", "sending"))
+		out, err := watchRunning(t, start,
+			poll("bouncing", bouncedConf(conf(sentBefore, linksLive, ""), bouncedLater)),
+			poll("bouncing", bouncedConf(conf(sentBefore, linksLive, ""), bouncedLater)))
+		checkErr(t, err, ErrReported)
+		checkOutput(t, out, sendingFrame(soon)+notSentLine)
+	})
+}
+
+// A queued mail gets its own frame, with its reason read on every poll, and is
+// followed as a mail being sent is: no links' end is judged while it waits.
+func TestWatchShowsAQueuedMail(t *testing.T) {
+	start := entry("waiting", queuedConf(sentBefore, dailyQueue))
 	out, err := watchRunning(t, start,
-		poll("bouncing", conf(sentBefore, linksLive, "")),
-		poll("bouncing", conf(sentBefore, linksLive, "")),
+		poll("waiting", queuedConf(sentBefore, dailyQueue)),
+		poll("waiting", queuedConf(sentBefore, unansweredQueue)),
+		poll("waiting", conf(sentBefore, "", "sending")),
+		poll("waiting", conf(sentDuring, linksLive, "")),
 		confirmedPoll())
 	if err != nil {
 		t.Errorf("watch() error = %v, want nil", err)
 	}
-	checkOutput(t, out, waitingFrame(soon)+waitingFrame(soon)+confirmedLines)
+	checkOutput(t, out, queuedFrame(dailyReason, soon)+queuedFrame(unansweredReason, soon)+sendingFrame(soon)+waitingFrame(soon)+confirmedLines)
+}
+
+// The links' end is read only when nothing is pending: a mail being sent or
+// queued is followed even when the confirmation carries a link time already
+// past, a fixture the server never sends.
+func TestWatchReadsNoLinkTimeWhileAMailIsPending(t *testing.T) {
+	queuedPast := queuedConf(sentBefore, dailyQueue)
+	queuedPast.LinkExpiresAt = ptr(linksGone)
+	start := entry("waiting", conf(sentBefore, linksGone, "sending"))
+	out, err := watchRunning(t, start,
+		poll("waiting", conf(sentBefore, linksGone, "sending")),
+		poll("waiting", queuedPast),
+		poll("waiting", conf(sentDuring, linksLive, "")),
+		confirmedPoll())
+	if err != nil {
+		t.Errorf("watch() error = %v, want nil", err)
+	}
+	checkOutput(t, out, sendingFrame(soon)+queuedFrame(dailyReason, soon)+waitingFrame(soon)+confirmedLines)
+}
+
+// A queued mail that goes with no mail handed over was dropped unsent, and
+// ends as a mail that could not be sent does, the first such poll keeping the
+// queued frame.
+func TestWatchEndsWhenAQueuedMailIsDropped(t *testing.T) {
+	start := entry("waiting", queuedConf(sentBefore, dailyQueue))
+	out, err := watchRunning(t, start,
+		poll("waiting", conf(sentBefore, linksLive, "")),
+		poll("waiting", conf(sentBefore, linksLive, "")))
+	checkErr(t, err, ErrReported)
+	checkOutput(t, out, queuedFrame(dailyReason, soon)+notSentLine)
+}
+
+// A queued mail whose answer leaves out why reads as a mail being sent.
+func TestWatchReadsAQueuedMailWithoutItsReasonAsSending(t *testing.T) {
+	start := entry("waiting", conf(sentBefore, "", "queued"))
+	out, err := watchRunning(t, start, poll("waiting", conf(sentBefore, "", "queued")), confirmedPoll())
+	if err != nil {
+		t.Errorf("watch() error = %v, want nil", err)
+	}
+	checkOutput(t, out, sendingFrame(soon)+confirmedLines)
 }
 
 func TestWatchFromABouncingAddressFollowsItsMail(t *testing.T) {
@@ -568,7 +710,7 @@ func TestWatchFramesFollowTheMail(t *testing.T) {
 func TestWatchTreatsAnUnknownPendingAsSending(t *testing.T) {
 	start := entry("waiting", conf(sentBefore, linksLive, ""))
 	out, err := watchRunning(t, start,
-		poll("waiting", conf(sentBefore, linksLive, "queued")),
+		poll("waiting", conf(sentBefore, linksLive, "relaying")),
 		poll("waiting", conf(sentBefore, linksLive, "")),
 		poll("waiting", conf(sentBefore, linksLive, "")))
 	checkErr(t, err, ErrReported)
@@ -788,9 +930,12 @@ func TestWatchInJapanese(t *testing.T) {
 		{"declined", entry("waiting", conf(sentBefore, linksLive, "")), []answer{poll("declined", nil)},
 			"✗ info@example.org が受信を拒否しました。to= に別のアドレスを指定してください。\n"},
 		{"bounced", entry("waiting", conf(sentBefore, linksLive, "")), []answer{poll("bouncing", nil)},
-			"✗ info@example.org への確認メールが不達になりました。アドレスを確認し、誤っている場合は to= に別のアドレスを指定してください。\n"},
+			"✗ info@example.org への確認メールが不達になりました。アドレスを確認し、誤っている場合は to= に別のアドレスを指定してください。正しい場合は、時間をおいて --resend を付けて再実行してください。\n"},
 		{"not sent", entry("waiting", conf("", "", "sending")), []answer{poll("waiting", nil), poll("waiting", nil)},
-			sending + "✗ info@example.org への確認リンクを送信できませんでした。新しいリンクを送信するには `kamakiri email register info@example.org` を再実行してください。\n"},
+			sending + "✗ info@example.org への確認リンクを送信できませんでした。新しいリンクを送信するには `kamakiri email register info@example.org --resend` を実行してください。\n"},
+		{"dropped", entry("waiting", queuedConf("", unansweredQueue)), []answer{poll("waiting", nil), poll("waiting", nil)},
+			"  ⧗ info@example.org への確認リンクは送信待ちです（" + unansweredReasonJA + "）… 引き続き監視しています（経過1分未満）。\n" +
+				"✗ info@example.org への確認リンクを送信できませんでした。新しいリンクを送信するには `kamakiri email register info@example.org --resend` を実行してください。\n"},
 		{"expired", entry("waiting", conf(sentBefore, linksLive, "")), []answer{poll("waiting", conf(sentBefore, linksGone, ""))},
 			"✗ info@example.org への確認リンクは、クリックされないまま期限切れになりました。新しいリンクを送信するには `kamakiri email register info@example.org` を再実行してください。\n"},
 	}

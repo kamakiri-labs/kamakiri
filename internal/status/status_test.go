@@ -4136,6 +4136,14 @@ func TestStatusFormsBlock(t *testing.T) {
 	waiting.State = "waiting"
 	waiting.To = api.FormTo{Address: "info@toto.com", State: "waiting"}
 
+	bouncing := siteForm("f_7Hq2xK9pLm", "contact")
+	bouncing.State = "bouncing"
+	bouncing.To = api.FormTo{Address: "info@toto.com", State: "bouncing"}
+
+	bouncingLogin := siteForm("f_3Wd8nB5kQs", "newsletter")
+	bouncingLogin.State = "bouncing"
+	bouncingLogin.To = api.FormTo{LoginAddress: true, State: "bouncing"}
+
 	hostile := siteForm("f_7Hq2xK9pLm", "con\x1b]0;x\x07tact")
 	hostile.State = "declined"
 	hostile.To = api.FormTo{Address: "in\x1b[31mfo@toto.com\n", State: "declined"}
@@ -4202,8 +4210,19 @@ Forms:
 			block: `
 Forms:
   toto.com/contact     info@toto.com  waiting for confirmation  0 stored
-    info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run ` + "`kamakiri email register info@toto.com`" + ` to follow it.
+    info@toto.com has not confirmed yet; posts are stored, and mailed once it does. Run ` + "`kamakiri email register info@toto.com`" + ` to follow it, with --resend if its link was lost.
   toto.com/newsletter  login address  frozen\x1B[2J             0 stored
+`,
+		},
+		{
+			name: "a form to a bouncing address and one to the bouncing login address",
+			list: withSite(&api.FormList{Forms: []api.Form{bouncing, bouncingLogin}}),
+			block: `
+Forms:
+  toto.com/contact     info@toto.com  not mailing (bouncing)  0 stored
+    Mail to info@toto.com bounced, so posts are stored but not mailed. Run ` + "`kamakiri email register info@toto.com --resend`" + ` to send a new confirmation link, or name another address in to= and deploy.
+  toto.com/newsletter  login address  not mailing (bouncing)  0 stored
+    Form mail to your login address bounced, so posts are stored but not mailed. It clears the next time you log in with ` + "`kamakiri login`" + `.
 `,
 		},
 		{

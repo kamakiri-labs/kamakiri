@@ -57,38 +57,51 @@ type watchOpts struct {
 	ctx          context.Context
 }
 
-// frame is the one row the watch keeps redrawn while it waits.
-type frame int
+type frameKind int
 
 const (
-	frameWaiting frame = iota
+	frameWaiting frameKind = iota
 	frameSending
 	frameDeployNotice
+	frameQueued
 )
 
+// frame is the one row the watch keeps redrawn while it waits. reason is the
+// worded reason of a queued mail, and empty for every other kind.
+type frame struct {
+	kind   frameKind
+	reason string
+}
+
 func (f frame) line(address, elapsed string) string {
-	switch f {
+	switch f.kind {
 	case frameSending:
 		return i18n.Tf("email.watch_frame_sending", address, elapsed)
 	case frameDeployNotice:
 		return i18n.Tf("email.watch_frame_deploy_notice", address, elapsed)
+	case frameQueued:
+		return i18n.Tf("email.watch_frame_queued", address, f.reason, elapsed)
 	default:
 		return i18n.Tf("email.watch_frame_waiting", address, elapsed)
 	}
 }
 
-// frameFor is the frame a pending value calls for. A value this CLI does not
-// know reads as a mail being sent, so a newer server's step on the way to the
-// mail service is shown and followed as sending is.
-func frameFor(pending *string) frame {
-	switch {
-	case pending == nil:
-		return frameWaiting
-	case *pending == "after_notice":
-		return frameDeployNotice
-	default:
-		return frameSending
+// frameFor is the frame an address's confirmation calls for, its queued
+// reason worded for address. A pending value this CLI does not know, and a
+// queued one whose answer leaves out why, read as a mail being sent, so a
+// newer server's step on the way to the mail service is shown and followed as
+// sending is.
+func frameFor(c api.EmailConfirmation, address string) frame {
+	if c.Pending == nil {
+		return frame{kind: frameWaiting}
 	}
+	if *c.Pending == "after_notice" {
+		return frame{kind: frameDeployNotice}
+	}
+	if reason, ok := queuedReason(c, address); ok {
+		return frame{kind: frameQueued, reason: reason}
+	}
+	return frame{kind: frameSending}
 }
 
 // watch polls the account's addresses until start's owner answers or the wait
@@ -99,9 +112,8 @@ func frameFor(pending *string) frame {
 // forms.OneLine.
 //
 // It returns nil once the address confirms; ErrReported after printing the ✗
-// line of a decline, a bounce (unless the wait began on a bouncing address,
-// whose bounce a click on a link already sent clears), a followed mail that
-// could not be sent, or links that have ended; and ErrWatchInterrupted after
+// line of a decline, a bounce, a followed mail that could not be sent or was
+// dropped unsent, or links that have ended; and ErrWatchInterrupted after
 // printing the stop line when ctx is done. It returns unprinted, for the caller
 // to print, the error of an address no longer listed or in a state this CLI
 // does not know, the error of ten failed reads running, and
@@ -117,8 +129,18 @@ func frameFor(pending *string) frame {
 // same last_sent_at means it was not, but only when two polls running say so,
 // since the server builds its answer from more than one read and one poll can
 // catch a hand-over, or the release of a mail held behind a deploy notice,
-// half done. Not following a mail, the wait ends once the links stop working,
-// judged against opts.now.
+// half done. A queued mail is followed as one being sent is. Not following a
+// mail, the wait ends once the links stop working, judged against opts.now;
+// link_expires_at is read only then, since the server gives none while a mail
+// is pending.
+//
+// A wait that began on a waiting address ends on the first poll that shows it
+// bouncing. One that began on a bouncing address cannot read a bounce from the
+// state, which a bounce leaves as it is, nor from the bounce of an earlier
+// mail, which a click on a link sent since still clears. It ends on a bounce
+// only when nothing is pending, no followed mail is still to be told handed
+// over or not, and last_bounced_at is later than last_sent_at: the last mail
+// handed over is the one that bounced.
 func watch(client APIClient, start api.Email, out io.Writer, opts watchOpts) error {
 	began := opts.now()
 	shown := forms.OneLine(start.Address)
@@ -127,7 +149,7 @@ func watch(client APIClient, start api.Email, out io.Writer, opts watchOpts) err
 	initial := confirmationOf(start)
 	baseline := initial.LastSentAt
 	following := initial.Pending != nil
-	current := frameFor(initial.Pending)
+	current := frameFor(initial, start.Address)
 	unchanged := 0
 	failures := 0
 
@@ -180,7 +202,7 @@ func watch(client APIClient, start api.Email, out io.Writer, opts watchOpts) err
 			case c.Pending != nil:
 				following = true
 				unchanged = 0
-				current = frameFor(c.Pending)
+				current = frameFor(c, start.Address)
 			case following && sameTime(c.LastSentAt, baseline):
 				unchanged++
 				if unchanged >= 2 {
@@ -191,11 +213,17 @@ func watch(client APIClient, start api.Email, out io.Writer, opts watchOpts) err
 				following = false
 				unchanged = 0
 				baseline = c.LastSentAt
+				// Only a wait that began on a bouncing address reaches here with
+				// the address bouncing; one that began waiting has already ended.
+				if e.State == "bouncing" && laterThan(c.LastBouncedAt, c.LastSentAt) {
+					r.Commit(i18n.Tf("email.watch_bounced", shown))
+					return ErrReported
+				}
 				if c.LinkExpiresAt == nil || linksEnded(&c, now) {
 					r.Commit(i18n.Tf("email.watch_expired", shown))
 					return ErrReported
 				}
-				current = frameWaiting
+				current = frame{kind: frameWaiting}
 			}
 			r.Transient(current.line(shown, streamui.HumanizeElapsed(now.Sub(began))))
 		}
@@ -209,8 +237,8 @@ func watch(client APIClient, start api.Email, out io.Writer, opts watchOpts) err
 	}
 }
 
-// confirmationOf is an address's confirmation, a missing one read as all three
-// fields null.
+// confirmationOf is an address's confirmation, a missing one read as every
+// field null.
 func confirmationOf(e api.Email) api.EmailConfirmation {
 	if e.Confirmation == nil {
 		return api.EmailConfirmation{}
@@ -225,6 +253,36 @@ func sameTime(a, b *string) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+// queuedReason is the worded reason of a queued mail, reported false unless
+// the confirmation says queued and carries why.
+func queuedReason(c api.EmailConfirmation, address string) (string, bool) {
+	if c.Pending == nil || *c.Pending != "queued" || c.Queued == nil {
+		return "", false
+	}
+	return forms.QueuedReason(c.Queued.Reason, c.Queued.NotBefore, address), true
+}
+
+// parseTime reads a server time, reporting false for one that is null or does
+// not parse.
+func parseTime(iso *string) (time.Time, bool) {
+	if iso == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, *iso)
+	return t, err == nil
+}
+
+// laterThan reports whether time a is strictly later than time b, a time that
+// is null or does not parse read as never, earlier than any other.
+func laterThan(a, b *string) bool {
+	ta, ok := parseTime(a)
+	if !ok {
+		return false
+	}
+	tb, ok := parseTime(b)
+	return !ok || ta.After(tb)
 }
 
 func findEmail(emails []api.Email, address string) *api.Email {

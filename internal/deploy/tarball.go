@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/kamakiri-labs/kamakiri/internal/i18n"
 )
@@ -100,11 +102,12 @@ func (t *tempTarball) Close() error {
 //     dir, to a directory whose own name is .well-known or does not start with
 //     a dot and that is not dir itself; otherwise it is skipped without an
 //     error, whatever it is. Below it every rule here holds as anywhere else.
-//   - Every other entry is resolved through its symlinks. A target outside dir
-//     is an error naming the entry, and a target whose own name starts with a
-//     dot is skipped. Only the entry's name and the target's last component
-//     are checked, so a plain link into a dot-directory (docs pointing at
-//     .vitepress/dist) is followed.
+//   - Every other entry is resolved through its symlinks. A link whose target
+//     does not exist is an error naming the entry, a target outside dir is
+//     another, and a target whose own name starts with a dot is skipped. Only
+//     the entry's name and the target's last component are checked, so a
+//     plain link into a dot-directory (docs pointing at .vitepress/dist) is
+//     followed.
 //   - A file is packed as a regular entry under the entry's path, with the
 //     target's contents. No directory entries are written.
 //   - A target that is neither a regular file nor a directory (a named pipe,
@@ -265,6 +268,14 @@ func (w *walker) walk(dirPath, prefix string, onPath map[string]bool, link strin
 		// dot-directory (.git/config, .vitepress/dist) still packs.
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
+			// The entry's own type, read before resolving, decides that it is a
+			// link, so a plain file removed mid-walk is not reported as one.
+			// filepath.EvalSymlinks reports a link through a regular file
+			// (x -> index.html/sub) as syscall.ENOTDIR on every platform, which
+			// is not fs.ErrNotExist, so both errors mean the link leads nowhere.
+			if entry.Type()&fs.ModeSymlink != 0 && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+				return errors.New(i18n.Tf("deploy.err_symlink_dangling", rel))
+			}
 			return fmt.Errorf("%s: %w", i18n.Tf("deploy.err_resolve_symlink", rel), err)
 		}
 		if !w.inside(resolved) {

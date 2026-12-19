@@ -3586,7 +3586,7 @@ func TestFormsArmReachesTheAPI(t *testing.T) {
 				"To:            login address\n" +
 				"State:         ready\n" +
 				"Success path:  (thank-you page)\n" +
-				"Stored:        0 submissions, 0 honeypot hits\n" +
+				"Stored:        0 submissions\n" +
 				"Mailed today:  0 of 50\n" +
 				"\n" +
 				"Refused posts, last 14 days: none\n",
@@ -3813,13 +3813,14 @@ func TestEmailWithoutACredentialGoldens(t *testing.T) {
 	})
 }
 
-const usageEmailRegister = "Usage: kamakiri email register <address> [--no-wait]\n"
+const usageEmailRegister = "Usage: kamakiri email register <address> [--resend] [--no-wait]\n"
 
-// `email register` takes one address and `--no-wait`. With no address, or an
-// empty one, it prints its usage line alone; any other flag, a second address
-// and a single-dash argument with no `@` are named after it, a flag's value
-// cut off; `--no-wait` given a value is refused as a switch. An address the
-// grammar refuses gets its own line. Nothing is sent for any of them.
+// `email register` takes one address, `--resend` and `--no-wait`. With no
+// address, or an empty one, it prints its usage line alone; any other flag, a
+// second address and a single-dash argument with no `@` are named after it, a
+// flag's value cut off; either switch given a value is refused as a switch. An
+// address the grammar refuses gets its own line. Nothing is sent for any of
+// them.
 func TestEmailRegisterCommandLineRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -3838,6 +3839,9 @@ func TestEmailRegisterCommandLineRefusals(t *testing.T) {
 		{name: "a double-dash address", args: []string{"email", "register", "--a@toto.com"}, stderr: usageEmailRegister + "Unexpected argument: --a@toto.com\n"},
 		{name: "a single-dash flag", args: []string{"email", "register", "a@toto.com", "-x"}, stderr: usageEmailRegister + "Unexpected argument: -x\n"},
 		{name: "--no-wait with a value", args: []string{"email", "register", "a@toto.com", "--no-wait=x"}, stderr: "Error: --no-wait takes no value\n"},
+		{name: "--resend with a value", args: []string{"email", "register", "a@toto.com", "--resend=true"}, stderr: "Error: --resend takes no value\n"},
+		{name: "--resend alone", args: []string{"email", "register", "--resend"}, stderr: usageEmailRegister},
+		{name: "--resend and --no-wait alone", args: []string{"email", "register", "--resend", "--no-wait"}, stderr: usageEmailRegister},
 		{name: "a second address to escape", args: []string{"email", "register", "a@toto.com", "b\x1b[31m@toto.com\n"}, stderr: usageEmailRegister + "Unexpected argument: b\\x1B[31m@toto.com\\x0A\n"},
 		{name: "an address the grammar refuses", args: []string{"email", "register", "info@toto"}, stderr: "info@toto is not an email address\n"},
 	} {
@@ -3880,16 +3884,19 @@ func runEmailRegisterArm(t *testing.T, args []string, status int, body string) (
 }
 
 // The register arm reaches the API with the address lowered, a single-dash
-// argument holding an `@` taken as the address, and `--no-wait` in any
-// position. Its stdout is not a terminal, so it returns after the closing line
-// with exit 0, and a refusal goes to stderr with exit 1.
+// argument holding an `@` taken as the address, and `--resend` and
+// `--no-wait` in any position, resend sent as a JSON boolean either way. Its
+// stdout is not a terminal, so it returns after the closing line with exit 0,
+// and a refusal goes to stderr with exit 1.
 func TestEmailRegisterArmReachesTheAPI(t *testing.T) {
 	const registered = `{"email":{"address":"%s","login_address":false,"state":"waiting","registered_at":"2026-11-25T01:15:09Z",` +
-		`"confirmation":{"last_sent_at":null,"link_expires_at":null,"pending":"sending"},"forms":[]},"registered":true,"confirmation":"sending"}`
+		`"confirmation":{"last_sent_at":null,"last_bounced_at":null,"link_expires_at":null,"pending":"sending","queued":null},"forms":[]},` +
+		`"registered":true,"confirmation":"sending"}`
 	lines := func(address string) string {
 		return "✓ registered: " + address + "\n" +
 			"We are sending a confirmation link to " + address + ", from Kamakiri, with the subject\n" +
 			"\"Confirm mail from Kamakiri forms / Kamakiri のフォームからのメール受信の確認\".\n" +
+			"An address receives at most one confirmation link a day, so if " + address + " has already had one today, the link goes out after 00:00 JST.\n" +
 			"If it does not arrive, ask the owner of " + address + " to look in spam.\n" +
 			"Run `kamakiri email register " + address + "` again, or `kamakiri email list`, to see when it confirms.\n"
 	}
@@ -3897,11 +3904,16 @@ func TestEmailRegisterArmReachesTheAPI(t *testing.T) {
 		name    string
 		args    []string
 		address string
+		resend  bool
 	}{
-		{"an address in capitals", []string{"email", "register", "Info@Toto.com"}, "info@toto.com"},
-		{"an address starting with a dash", []string{"email", "register", "-a@toto.com"}, "-a@toto.com"},
-		{"--no-wait first", []string{"email", "register", "--no-wait", "info@toto.com"}, "info@toto.com"},
-		{"--no-wait last", []string{"email", "register", "info@toto.com", "--no-wait"}, "info@toto.com"},
+		{"an address in capitals", []string{"email", "register", "Info@Toto.com"}, "info@toto.com", false},
+		{"an address starting with a dash", []string{"email", "register", "-a@toto.com"}, "-a@toto.com", false},
+		{"--no-wait first", []string{"email", "register", "--no-wait", "info@toto.com"}, "info@toto.com", false},
+		{"--no-wait last", []string{"email", "register", "info@toto.com", "--no-wait"}, "info@toto.com", false},
+		{"--resend last", []string{"email", "register", "info@toto.com", "--resend"}, "info@toto.com", true},
+		{"--resend first", []string{"email", "register", "--resend", "info@toto.com"}, "info@toto.com", true},
+		{"--resend then --no-wait", []string{"email", "register", "info@toto.com", "--resend", "--no-wait"}, "info@toto.com", true},
+		{"--no-wait then --resend", []string{"email", "register", "--no-wait", "--resend", "info@toto.com"}, "info@toto.com", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdout, stderr, code, requests := runEmailRegisterArm(t, tc.args, http.StatusOK, fmt.Sprintf(registered, tc.address))
@@ -3911,11 +3923,37 @@ func TestEmailRegisterArmReachesTheAPI(t *testing.T) {
 			if want := lines(tc.address); stdout != want {
 				t.Errorf("stdout:\n%s\nwant:\n%s", stdout, want)
 			}
-			if want := []string{`POST /v1/emails {"address":"` + tc.address + `"}`}; !slices.Equal(requests, want) {
+			body := fmt.Sprintf(`{"address":"%s","resend":%t}`, tc.address, tc.resend)
+			if want := []string{"POST /v1/emails " + body}; !slices.Equal(requests, want) {
 				t.Errorf("requests = %q, want %q", requests, want)
 			}
 		})
 	}
+
+	t.Run("a full confirmation queue", func(t *testing.T) {
+		stdout, stderr, code, requests := runEmailRegisterArm(t, []string{"email", "register", "info@toto.com", "--resend"}, http.StatusTooManyRequests,
+			`{"code":"confirmation_queue_full","message":"this account already has 7 confirmation mails waiting to go out."}`)
+		const want = "this account already has 10 confirmation mails waiting to go out. Wait until some have gone out, then try again\n"
+		if code != 1 || stdout != "" || stderr != want {
+			t.Errorf("exited %d, stdout %q, stderr %q; want 1, nothing and %q", code, stdout, stderr, want)
+		}
+		if len(requests) != 1 {
+			t.Errorf("requests = %q, want one", requests)
+		}
+	})
+
+	// A bouncing address with no link it could click is not followed without
+	// --resend: one line on stderr, exit 1 and nothing on stdout.
+	t.Run("a bouncing address the command stops on", func(t *testing.T) {
+		stdout, stderr, code, _ := runEmailRegisterArm(t, []string{"email", "register", "info@toto.com"}, http.StatusOK,
+			`{"email":{"address":"info@toto.com","login_address":false,"state":"bouncing","registered_at":"2026-11-25T01:15:09Z",`+
+				`"confirmation":{"last_sent_at":"2026-11-25T01:15:10Z","last_bounced_at":"2026-11-25T01:20:00Z","link_expires_at":"2099-12-02T01:15:09Z","pending":null,"queued":null},"forms":[]},`+
+				`"registered":false,"confirmation":"none"}`)
+		const want = "Mail to info@toto.com bounced. Run with --resend to send a new confirmation link; a click on it clears the bounce.\n"
+		if code != 1 || stdout != "" || stderr != want {
+			t.Errorf("exited %d, stdout %q, stderr %q; want 1, nothing and %q", code, stdout, stderr, want)
+		}
+	})
 
 	t.Run("a refusal", func(t *testing.T) {
 		stdout, stderr, code, requests := runEmailRegisterArm(t, []string{"email", "register", "Old@Toto.com"}, http.StatusConflict,

@@ -853,6 +853,11 @@ func MapError(err error) error {
 		// Distinct again, so a flood of address registrations inherits none of
 		// the copies above.
 		return errors.New(i18n.T("api.err_email_rate_limited"))
+	case "confirmation_queue_full":
+		// Worded by the catalog rather than echoed, so the refusal has its
+		// Japanese. The line names 10, the published cap; the server's own
+		// message names the cap it runs with, which is the same in production.
+		return errors.New(i18n.T("api.err_confirmation_queue_full"))
 	case "deploy_key_refused", "site_not_in_key", "key_site_not_found", "deploy_key_limit":
 		return deployKeyError(apiErr)
 	case "invalid_domain":
@@ -1369,11 +1374,15 @@ type ChangeDestination struct {
 }
 
 // ChangeConfirmation is a confirmation mail a change prompted to Address.
-// Status is sending, sent, failed or after_notice. An address the change named
-// whose mail the server will not send, or did not, has no entry.
+// Status is sending, sent, failed, after_notice, queued or dropped. Reason and
+// NotBefore are set only for a queued mail, as EmailQueued's are, and are left
+// out of the encoding otherwise, as the wire leaves them out. An address the
+// change named whose mail the server will not send, or did not, has no entry.
 type ChangeConfirmation struct {
-	Address string `json:"address"`
-	Status  string `json:"status"`
+	Address   string `json:"address"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+	NotBefore string `json:"not_before,omitempty"`
 }
 
 type formResponse struct {
@@ -1594,14 +1603,30 @@ type Email struct {
 
 // EmailConfirmation is where an address's confirmation mails stand, each time
 // an ISO 8601 UTC time to the second. LastSentAt is when the last confirmation
-// mail was handed to the mail service. LinkExpiresAt is when the address's
-// confirm and decline links stop working, past or future, and nil before the
-// first mail is taken on and once a link has been used. Pending is sending or
-// after_notice while a confirmation mail is on its way, and nil otherwise.
+// mail was handed to the mail service, and LastBouncedAt when a confirmation
+// mail of this account to the address last hard-bounced. LinkExpiresAt is when
+// the address's confirm and decline links stop working, past or future, and
+// nil before the first mail is taken on, once a link has been used, and
+// whenever Pending is not nil. Pending is sending, after_notice or queued
+// while a confirmation mail is on its way, and nil otherwise. Queued is set
+// only while Pending is queued, and says why the mail waits.
 type EmailConfirmation struct {
-	LastSentAt    *string `json:"last_sent_at"`
-	LinkExpiresAt *string `json:"link_expires_at"`
-	Pending       *string `json:"pending"`
+	LastSentAt    *string      `json:"last_sent_at"`
+	LastBouncedAt *string      `json:"last_bounced_at"`
+	LinkExpiresAt *string      `json:"link_expires_at"`
+	Pending       *string      `json:"pending"`
+	Queued        *EmailQueued `json:"queued"`
+}
+
+// EmailQueued is why a queued confirmation mail waits. Reason is account_daily
+// when the account has sent its 3 confirmation mails of the day, or
+// address_unanswered when the address has 3 from this account unanswered.
+// NotBefore is the ISO 8601 UTC time that wait ends. Asked is true for a mail
+// the account asked for, and false for one a deploy or rollback prompted.
+type EmailQueued struct {
+	Reason    string `json:"reason"`
+	NotBefore string `json:"not_before"`
+	Asked     bool   `json:"asked"`
 }
 
 // EmailForm is a form that mails an address, named by its ID and its form
@@ -1636,9 +1661,9 @@ func (c *Client) ListEmails(address string) ([]Email, error) {
 // EmailRegistration is the answer to POST /v1/emails. Email is the address's
 // rendering after the request, the login address's own when the address named
 // is the account's login address. Registered is true when the request added
-// the address to the account. Confirmation is sending when this request took a
-// confirmation mail on, and none otherwise, a mail already on its way
-// included.
+// the address to the account. Confirmation is sending or queued when this
+// request took a confirmation mail on, queued exactly when the rendering's
+// Pending is queued, and none otherwise, a mail already on its way included.
 type EmailRegistration struct {
 	Email        Email  `json:"email"`
 	Registered   bool   `json:"registered"`
@@ -1647,11 +1672,12 @@ type EmailRegistration struct {
 
 // RegisterEmail calls POST /v1/emails (authenticated, login key only) to
 // register an address for the account's forms to mail. The address is sent as
-// given, and the server normalises it. Registering an address already on the
-// account is not an error: the answer then says what the request did, which
-// may be nothing.
-func (c *Client) RegisterEmail(address string) (*EmailRegistration, error) {
-	body := map[string]string{"address": address}
+// given, and the server normalises it. resend asks for a new confirmation mail
+// to an address already waiting or bouncing, and is always sent, false
+// included. Registering an address already on the account is not an error:
+// the answer then says what the request did, which may be nothing.
+func (c *Client) RegisterEmail(address string, resend bool) (*EmailRegistration, error) {
+	body := map[string]any{"address": address, "resend": resend}
 	var result EmailRegistration
 	if err := c.doJSON("POST", "/v1/emails", body, &result); err != nil {
 		return nil, err
